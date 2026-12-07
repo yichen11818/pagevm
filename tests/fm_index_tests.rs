@@ -6,7 +6,7 @@ use pagevm::index::{FmIndex, DOC_SEP};
 
 fn naive_suffix_array(text: &[u32]) -> Vec<u32> {
     let mut sa: Vec<u32> = (0..text.len() as u32).collect();
-    sa.sort_by(|&a, &b| text[a as usize..].cmp(&text[b as usize..]));
+    sa.sort_by_key(|&a| &text[a as usize..]);
     sa
 }
 

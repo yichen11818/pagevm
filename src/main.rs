@@ -901,11 +901,11 @@ fn run_benchmark(
         }
     }
 
-    fm_count_us.sort_by(|a, b| a.total_cmp(b));
-    fm_locate_us.sort_by(|a, b| a.total_cmp(b));
-    page_search_us.sort_by(|a, b| a.total_cmp(b));
-    linear_scan_us.sort_by(|a, b| a.total_cmp(b));
-    extract_page_us.sort_by(|a, b| a.total_cmp(b));
+    fm_count_us.sort_by(f64::total_cmp);
+    fm_locate_us.sort_by(f64::total_cmp);
+    page_search_us.sort_by(f64::total_cmp);
+    linear_scan_us.sort_by(f64::total_cmp);
+    extract_page_us.sort_by(f64::total_cmp);
 
     let count_p50 = percentile(&fm_count_us, 0.50);
     let scan_p50 = percentile(&linear_scan_us, 0.50);
