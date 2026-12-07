@@ -152,10 +152,10 @@ fn test_sais_against_naive_edge_and_random() {
     for alpha in [2usize, 3, 5, 16, 257] {
         for _ in 0..50 {
             let len = (rng.next() % 180) as usize + 1;
-            let mut t: Vec<u32> = (0..len)
+            let t: Vec<u32> = (0..len)
                 .map(|_| (rng.next() as usize % (alpha - 1) + 1) as u32)
+                .chain(std::iter::once(0))
                 .collect();
-            t.push(0);
             let got = build_suffix_array(&t, alpha);
             let exp = naive_suffix_array(&t);
             assert_eq!(got, exp, "SA-IS mismatch alpha={alpha} len={len}");
