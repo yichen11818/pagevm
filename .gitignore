@@ -1,0 +1,16 @@
+/target
+Cargo.lock
+*.pvm
+.pagevm/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+dist/
+build/
+*.egg-info/
+.DS_Store
+Thumbs.db
+.env
+bench_tmp/

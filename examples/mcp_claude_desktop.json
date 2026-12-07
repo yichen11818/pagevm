@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "pagevm": {
+      "command": "pagevm",
+      "args": ["--store", "/absolute/path/to/.pagevm", "mcp", "--budget", "16384"]
+    }
+  }
+}

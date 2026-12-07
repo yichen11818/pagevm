@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: Rust (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --verbose
+      - name: Build release binary
+        run: cargo build --release
+      - name: Smoke test CLI & Python SDK
+        shell: bash
+        run: |
+          BIN="./target/release/pagevm"
+          PY="python3"
+          if [ -f "./target/release/pagevm.exe" ]; then
+            BIN="./target/release/pagevm.exe"
+            PY="python"
+          fi
+          "$PY" --version
+          "$BIN" --store ./.ci_pagevm index ./examples/sample_kb
+          "$BIN" --store ./.ci_pagevm stat
+          "$BIN" --store ./.ci_pagevm sleep --min-dupe-len 100
+          "$BIN" --store ./.ci_pagevm verify "ERR_REFRESH_REUSE_4019"
+          PAGEVM_BIN="$BIN" PYTHONPATH=./python "$PY" -m unittest discover -s python/tests -v
+          rm -rf ./.ci_pagevm

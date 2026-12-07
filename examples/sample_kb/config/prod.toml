@@ -1,0 +1,16 @@
+[auth]
+algorithm = "Ed25519"
+access_token_ttl_secs = 900
+refresh_rotation = true
+revocation_sla_ms = 500
+key_rotation_days = 90
+
+[rate_limit]
+free_rpm = 120
+enterprise_rpm = 3000
+error_code = "ERR_RATE_LIMIT_4291"
+
+[billing]
+alert_ratio = 0.85
+hard_stop = true
+error_code = "ERR_BILLING_QUOTA_4023"

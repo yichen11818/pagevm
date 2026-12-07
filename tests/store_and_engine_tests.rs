@@ -1,0 +1,259 @@
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde_json::json;
+
+use pagevm::engine::agent::build_offline_pack;
+use pagevm::engine::rlm::eval_script;
+use pagevm::engine::sleep::{run_sleep, SleepOptions};
+use pagevm::engine::{GapStatus, VirtualMemorySession};
+use pagevm::mmu::{IndexOptions, VmStore};
+use pagevm::server::mcp::handle_jsonrpc_message;
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let id = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("pagevm_it_{}_{}_{}", tag, std::process::id(), id));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn test_store_incremental_lsm_compact_and_lossless_reconstruction() {
+    let src = temp_dir("src");
+    let store_dir = temp_dir("store");
+
+    let shared_license = "// Copyright 2026 PageVM Contributors. Licensed under the MIT License.\n// Permission is hereby granted, free of charge, to any person obtaining a copy of this software.\n";
+
+    let policy_v1 = "---\ntitle: Expense Policy\nversion: 1.0\ndate: 2024-01-15\nstatus: deprecated\ntags: [finance, policy]\n---\n\n# Expense Policy\n\n## Meals\nDaily meal cap is $50.\n\n## Travel\nEconomy flights only.\n".to_string();
+    let policy_v2 = "---\ntitle: Expense Policy\nversion: 2.0\ndate: 2026-03-01\nsupersedes: policy_v1.md\ntags: [finance, policy]\n---\n\n# Expense Policy\n\nSee older record in [v1](policy_v1.md).\n\n## Meals\nDaily meal cap is $85 effective 2026.\n\n## 中文说明\n差旅报销需要在返回后 14 个工作日内提交发票。\n".to_string();
+    let code_rs = format!(
+        "{shared_license}\npub struct Pager {{\n    pub budget: u32,\n}}\n\nimpl Pager {{\n    pub fn evict_lru(&mut self) -> bool {{\n        true\n    }}\n}}\n"
+    );
+    let code2_rs = format!(
+        "{shared_license}\npub fn boot_kernel() -> &'static str {{\n    \"PAGEVM_OK\"\n}}\n"
+    );
+
+    fs::write(src.join("policy_v1.md"), &policy_v1).unwrap();
+    fs::write(src.join("policy_v2.md"), &policy_v2).unwrap();
+    fs::write(src.join("pager.rs"), &code_rs).unwrap();
+    fs::write(src.join("boot.rs"), &code2_rs).unwrap();
+    // Write a binary file to verify skipping
+    fs::write(src.join("blob.bin"), [0u8, 159, 146, 150, 0, 255]).unwrap();
+
+    let mut store = VmStore::open_or_create(&store_dir, 16, 32).unwrap();
+    let rep = store.index_path(&src, &IndexOptions::default()).unwrap();
+    assert_eq!(rep.added, 4);
+    assert_eq!(rep.skipped_binary, 1);
+
+    // Re-index unchanged -> 0 new segments
+    let rep2 = store.index_path(&src, &IndexOptions::default()).unwrap();
+    assert_eq!(rep2.unchanged, 4);
+    assert_eq!(rep2.added, 0);
+    assert_eq!(store.stats().segment_count, 1);
+
+    // Update one file -> delta segment + 1 tombstone
+    let policy_v2_upd = policy_v2.replace("$85", "$95");
+    fs::write(src.join("policy_v2.md"), &policy_v2_upd).unwrap();
+    let rep3 = store.index_path(&src, &IndexOptions::default()).unwrap();
+    assert_eq!(rep3.updated, 1);
+    assert_eq!(store.stats().segment_count, 2);
+    assert_eq!(store.stats().tombstoned_docs, 1);
+    assert_eq!(store.count("$85", false), 0); // old version tombstoned!
+    assert_eq!(store.count("$95", false), 1);
+
+    // Delete original source dir to PROVE compaction reconstructs straight from compressed .pvm!
+    fs::remove_dir_all(&src).unwrap();
+
+    let sleep_rep = run_sleep(
+        &mut store,
+        &SleepOptions {
+            compact: true,
+            min_dupe_len: 80,
+            export_wiki: true,
+            summarize_with_llm: false,
+            max_llm_pages: 0,
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(sleep_rep.compacted_segments, 2);
+    assert_eq!(store.stats().segment_count, 1);
+    assert_eq!(store.stats().tombstoned_docs, 0);
+    assert!(
+        sleep_rep.duplicate_blocks_found >= 1,
+        "should detect shared license header via LCP"
+    );
+    assert!(
+        sleep_rep.conflicts_detected >= 2,
+        "should detect supersedes, deprecated, title collision"
+    );
+    assert!(store_dir.join("wiki/INDEX.md").exists());
+
+    // Exact lossless doc read after compaction
+    assert_eq!(store.read_doc("policy_v2.md").unwrap(), policy_v2_upd);
+    assert_eq!(store.read_doc("pager.rs").unwrap(), code_rs);
+
+    // CJK structural page search
+    let cjk_hits = store.search_pages("差旅报销 发票", true, 5);
+    assert!(!cjk_hits.is_empty());
+    assert_eq!(cjk_hits[0].doc_path, "policy_v2.md");
+    assert_eq!(cjk_hits[0].title, "中文说明");
+
+    // Backlinks
+    let links = store.links("policy_v1.md").unwrap();
+    assert!(links
+        .incoming
+        .iter()
+        .any(|r| r.source_doc == "policy_v2.md"));
+
+    // Regex search with literal anchor pre-filtering
+    let re_hits = store.regex_search(r"evict_[a-z]+\(", 10, 40).unwrap();
+    assert_eq!(re_hits.len(), 1);
+    assert_eq!(re_hits[0].doc_path, "pager.rs");
+
+    // Offline evidence pack
+    let pack = build_offline_pack(&store, "Daily meal cap effective 2026", 4096);
+    assert!(!pack.mounted_pages.is_empty());
+    assert!(pack.rendered_context.contains("$95"));
+
+    let _ = fs::remove_dir_all(&store_dir);
+}
+
+#[test]
+fn test_memr3_pager_gc_quote_verification_rlm_and_mcp() {
+    let store_dir = temp_dir("memr3");
+    let mut store = VmStore::open_or_create(&store_dir, 16, 32).unwrap();
+
+    let big_sec_a = format!(
+        "# Section A\n{}\nKEY_FACT_ALPHA = 42\n",
+        "alpha detail line ".repeat(60)
+    );
+    let big_sec_b = format!(
+        "# Section B\n{}\nKEY_FACT_BETA = 99\n",
+        "beta detail line ".repeat(60)
+    );
+    store.upsert_document("a.md", big_sec_a.as_bytes()).unwrap();
+    store.upsert_document("b.md", big_sec_b.as_bytes()).unwrap();
+
+    // Small RAM budget forces LRU eviction when paging in b.md after a.md
+    let mut vm = VirtualMemorySession::new(350);
+    let g = vm.add_gap("What are alpha and beta?".into());
+    assert_eq!(g.status, GapStatus::Open);
+
+    let o1 = vm.page_in(&store, "a.md#p0", false).unwrap();
+    assert!(!o1.already_resident);
+
+    // Record real verbatim quote -> VERIFIED
+    let e_ok = vm.record_evidence(
+        &store,
+        "Alpha is 42".into(),
+        "KEY_FACT_ALPHA = 42".into(),
+        Some("a.md"),
+    );
+    assert!(e_ok.verified_by_fm);
+
+    // Record hallucinated quote -> UNVERIFIED
+    let e_bad = vm.record_evidence(
+        &store,
+        "Alpha is 999".into(),
+        "KEY_FACT_ALPHA = 999".into(),
+        Some("a.md"),
+    );
+    assert!(!e_bad.verified_by_fm);
+
+    // Page in b.md -> auto-evicts a.md via LRU keeping retained evidence ID!
+    let o2 = vm.page_in(&store, "b.md#p0", false).unwrap();
+    assert_eq!(o2.auto_evicted, vec!["a.md#p0".to_string()]);
+    let snap = vm.snapshot();
+    assert_eq!(snap.evicted_stubs.len(), 1);
+    assert!(snap.evicted_stubs[0]
+        .retained_evidence_ids
+        .contains(&e_ok.id));
+
+    vm.resolve_gap(g.id, "Alpha=42, Beta=99".into(), vec![e_ok.id], false);
+    assert_eq!(vm.open_gap_count(), 0);
+
+    // RLM sandboxed script evaluation
+    let steps = eval_script(
+        &store,
+        "count(\"KEY_FACT_ALPHA\"); verify(\"KEY_FACT_BETA = 99\"); search(\"beta detail\", 3)",
+    )
+    .unwrap();
+    assert_eq!(steps.len(), 3);
+    assert_eq!(steps[0].result["count"], 1);
+    assert_eq!(steps[1].result["verified"], true);
+
+    // MCP JSON-RPC 2.0 handshake + tools/list + tools/call
+    let init = handle_jsonrpc_message(
+        &mut store,
+        &mut vm,
+        &json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}
+        }),
+    )
+    .unwrap();
+    assert_eq!(init["result"]["serverInfo"]["name"], "pagevm");
+
+    // Notification returns None
+    let notif = handle_jsonrpc_message(
+        &mut store,
+        &mut vm,
+        &json!({
+            "jsonrpc": "2.0", "method": "notifications/initialized"
+        }),
+    );
+    assert!(notif.is_none());
+
+    let list = handle_jsonrpc_message(
+        &mut store,
+        &mut vm,
+        &json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/list"
+        }),
+    )
+    .unwrap();
+    assert!(list["result"]["tools"].as_array().unwrap().len() >= 15);
+
+    let call = handle_jsonrpc_message(
+        &mut store,
+        &mut vm,
+        &json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": { "name": "vm_verify_quote", "arguments": { "quote": "KEY_FACT_ALPHA = 42" } }
+        }),
+    )
+    .unwrap();
+    assert_eq!(call["result"]["isError"], false);
+    assert!(call["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("\"verified\": true"));
+
+    let _ = fs::remove_dir_all(&store_dir);
+}
+
+#[test]
+fn test_corrupt_pvm_crc_detected() {
+    let store_dir = temp_dir("crc");
+    {
+        let mut store = VmStore::open_or_create(&store_dir, 16, 32).unwrap();
+        store
+            .upsert_document("hello.md", b"# Hello\nworld\n")
+            .unwrap();
+    }
+    let seg_path = store_dir.join("seg_000000.pvm");
+    let mut bytes = fs::read(&seg_path).unwrap();
+    bytes[12] ^= 0xFF; // flip a bit inside payload
+    fs::write(&seg_path, &bytes).unwrap();
+
+    let err = VmStore::open(&store_dir)
+        .err()
+        .expect("expected CRC mismatch");
+    assert!(err.to_string().contains("checksum mismatch"), "got: {err}");
+
+    let _ = fs::remove_dir_all(&store_dir);
+}

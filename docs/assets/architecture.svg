@@ -1,0 +1,118 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 430" width="980" height="430" role="img" aria-label="PageVM Virtual Memory Architecture">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b0e14"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <linearGradient id="accentGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#64748b"/>
+    </marker>
+    <marker id="arrowCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
+    </marker>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#34d399"/>
+    </marker>
+  </defs>
+
+  <rect x="2" y="2" width="976" height="426" rx="14" fill="url(#bg)" stroke="#232c3d" stroke-width="2"/>
+
+  <!-- Title -->
+  <text x="34" y="38" fill="#f1f5f9" font-family="-apple-system,Segoe UI,Inter,sans-serif" font-size="18" font-weight="700">PageVM Architecture — Virtual Memory for LLMs</text>
+  <text x="34" y="57" fill="#94a3b8" font-family="ui-monospace,SFMono-Regular,Consolas,monospace" font-size="11">ZERO CHUNKING · ZERO EMBEDDINGS · ZERO VECTOR DB · LOSSLESS SELF-INDEX</text>
+  <rect x="760" y="22" width="186" height="24" rx="12" fill="#0f293a" stroke="#38bdf8" stroke-opacity="0.45"/>
+  <text x="853" y="38" text-anchor="middle" fill="#38bdf8" font-family="ui-monospace,Consolas,monospace" font-size="10.5" font-weight="600">SINGLE RUST BINARY</text>
+
+  <!-- Column 1: Raw Corpus -->
+  <rect x="34" y="88" width="166" height="222" rx="10" fill="#131924" stroke="#283548"/>
+  <text x="117" y="112" text-anchor="middle" fill="#e2e8f0" font-family="-apple-system,Segoe UI,sans-serif" font-size="12.5" font-weight="600">Raw Documents</text>
+  <text x="117" y="128" text-anchor="middle" fill="#64748b" font-family="ui-monospace,Consolas,monospace" font-size="9.5">intact, un-shredded</text>
+  <rect x="50" y="144" width="134" height="28" rx="5" fill="#1a2232" stroke="#334155"/>
+  <text x="117" y="162" text-anchor="middle" fill="#cbd5e1" font-family="ui-monospace,Consolas,monospace" font-size="10.5">Markdown / Docs</text>
+  <rect x="50" y="180" width="134" height="28" rx="5" fill="#1a2232" stroke="#334155"/>
+  <text x="117" y="198" text-anchor="middle" fill="#cbd5e1" font-family="ui-monospace,Consolas,monospace" font-size="10.5">Code (RS/PY/TS/Go)</text>
+  <rect x="50" y="216" width="134" height="28" rx="5" fill="#1a2232" stroke="#334155"/>
+  <text x="117" y="234" text-anchor="middle" fill="#cbd5e1" font-family="ui-monospace,Consolas,monospace" font-size="10.5">TOML / YAML / HTML</text>
+  <rect x="50" y="252" width="134" height="28" rx="5" fill="#1a2232" stroke="#334155"/>
+  <text x="117" y="270" text-anchor="middle" fill="#cbd5e1" font-family="ui-monospace,Consolas,monospace" font-size="10.5">UTF-8 / CJK / Logs</text>
+  <text x="117" y="298" text-anchor="middle" fill="#34d399" font-family="ui-monospace,Consolas,monospace" font-size="9.5">0 LLM calls to ingest</text>
+
+  <!-- Arrow 1 -> 2 -->
+  <line x1="200" y1="199" x2="236" y2="199" stroke="#38bdf8" stroke-width="1.8" marker-end="url(#arrowCyan)"/>
+
+  <!-- Column 2: Disk Backing Store (.pvm LSM Segments) -->
+  <rect x="242" y="88" width="246" height="222" rx="10" fill="#0f1c29" stroke="#38bdf8" stroke-opacity="0.55" stroke-width="1.5"/>
+  <text x="365" y="112" text-anchor="middle" fill="#38bdf8" font-family="-apple-system,Segoe UI,sans-serif" font-size="12.5" font-weight="700">.pvm Self-Index (Disk Swap)</text>
+  <text x="365" y="128" text-anchor="middle" fill="#7dd3fc" font-family="ui-monospace,Consolas,monospace" font-size="9.5">arXiv:2506.12229 · LSM + CRC32</text>
+
+  <rect x="258" y="142" width="214" height="72" rx="6" fill="#0b131e" stroke="#1e3a52"/>
+  <text x="365" y="160" text-anchor="middle" fill="#f1f5f9" font-family="ui-monospace,Consolas,monospace" font-size="10.5" font-weight="600">Compressed FM-Index</text>
+  <text x="365" y="176" text-anchor="middle" fill="#94a3b8" font-family="ui-monospace,Consolas,monospace" font-size="9.2">O(n) SA-IS + BWT + Huffman Wavelet</text>
+  <text x="365" y="191" text-anchor="middle" fill="#94a3b8" font-family="ui-monospace,Consolas,monospace" font-size="9.2">Uniform-Word Elided Rank BitVec</text>
+  <text x="365" y="206" text-anchor="middle" fill="#34d399" font-family="ui-monospace,Consolas,monospace" font-size="9.2">Bit-Packed SA/ISA → Lossless Extract</text>
+
+  <rect x="258" y="224" width="214" height="54" rx="6" fill="#0b131e" stroke="#1e3a52"/>
+  <text x="365" y="242" text-anchor="middle" fill="#f1f5f9" font-family="ui-monospace,Consolas,monospace" font-size="10.5" font-weight="600">Native Structural Page Table</text>
+  <text x="365" y="258" text-anchor="middle" fill="#94a3b8" font-family="ui-monospace,Consolas,monospace" font-size="9.2">doc#pN → [byte_start, byte_end)</text>
+  <text x="365" y="271" text-anchor="middle" fill="#94a3b8" font-family="ui-monospace,Consolas,monospace" font-size="9.2">Headings · Symbols · Backlinks · Meta</text>
+
+  <text x="365" y="298" text-anchor="middle" fill="#fbbf24" font-family="ui-monospace,Consolas,monospace" font-size="9.5">Smaller than raw text · O(|pat|) count</text>
+
+  <!-- Arrow 2 -> 3 -->
+  <line x1="488" y1="168" x2="526" y2="168" stroke="#34d399" stroke-width="1.8" marker-end="url(#arrowGreen)"/>
+  <text x="507" y="161" text-anchor="middle" fill="#34d399" font-family="ui-monospace,Consolas,monospace" font-size="8.2">page-in</text>
+  <line x1="526" y1="226" x2="488" y2="226" stroke="#64748b" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#arrow)"/>
+  <text x="507" y="241" text-anchor="middle" fill="#94a3b8" font-family="ui-monospace,Consolas,monospace" font-size="8.2">verify</text>
+
+  <!-- Column 3: MemR3 Working Memory + RLM -->
+  <rect x="532" y="88" width="234" height="222" rx="10" fill="#10211d" stroke="#34d399" stroke-opacity="0.55" stroke-width="1.5"/>
+  <text x="649" y="112" text-anchor="middle" fill="#34d399" font-family="-apple-system,Segoe UI,sans-serif" font-size="12.5" font-weight="700">Working Memory (RAM)</text>
+  <text x="649" y="128" text-anchor="middle" fill="#6ee7b7" font-family="ui-monospace,Consolas,monospace" font-size="9.5">MemR³ + RLM Controller</text>
+
+  <rect x="548" y="142" width="202" height="44" rx="6" fill="#0a1613" stroke="#1e453b"/>
+  <text x="649" y="160" text-anchor="middle" fill="#f1f5f9" font-family="ui-monospace,Consolas,monospace" font-size="10.2" font-weight="600">Resident Pages (Token Budget)</text>
+  <text x="649" y="175" text-anchor="middle" fill="#94a3b8" font-family="ui-monospace,Consolas,monospace" font-size="9">pin · auto LRU evict · intact sections</text>
+
+  <rect x="548" y="194" width="202" height="44" rx="6" fill="#0a1613" stroke="#1e453b"/>
+  <text x="649" y="212" text-anchor="middle" fill="#f1f5f9" font-family="ui-monospace,Consolas,monospace" font-size="10.2" font-weight="600">Evidence-Gap State Machine</text>
+  <text x="649" y="227" text-anchor="middle" fill="#34d399" font-family="ui-monospace,Consolas,monospace" font-size="9">FM-verified quotes · open/resolved gaps</text>
+
+  <rect x="548" y="246" width="202" height="40" rx="6" fill="#0a1613" stroke="#1e453b"/>
+  <text x="649" y="263" text-anchor="middle" fill="#f1f5f9" font-family="ui-monospace,Consolas,monospace" font-size="10.2" font-weight="600">Context GC (Masked Stubs)</text>
+  <text x="649" y="277" text-anchor="middle" fill="#94a3b8" font-family="ui-monospace,Consolas,monospace" font-size="9">RLM recursive sub_query fan-out</text>
+
+  <!-- Arrow 3 -> 4 -->
+  <line x1="766" y1="199" x2="800" y2="199" stroke="#38bdf8" stroke-width="1.8" marker-end="url(#arrowCyan)"/>
+
+  <!-- Column 4: Interfaces -->
+  <rect x="806" y="88" width="140" height="222" rx="10" fill="#131924" stroke="#283548"/>
+  <text x="876" y="112" text-anchor="middle" fill="#e2e8f0" font-family="-apple-system,Segoe UI,sans-serif" font-size="12.5" font-weight="600">Interfaces</text>
+  <text x="876" y="128" text-anchor="middle" fill="#64748b" font-family="ui-monospace,Consolas,monospace" font-size="9.5">model-agnostic</text>
+
+  <rect x="820" y="144" width="112" height="28" rx="5" fill="#1a2232" stroke="#38bdf8" stroke-opacity="0.4"/>
+  <text x="876" y="162" text-anchor="middle" fill="#e2e8f0" font-family="ui-monospace,Consolas,monospace" font-size="10">MCP (17 tools)</text>
+  <rect x="820" y="180" width="112" height="28" rx="5" fill="#1a2232" stroke="#334155"/>
+  <text x="876" y="198" text-anchor="middle" fill="#e2e8f0" font-family="ui-monospace,Consolas,monospace" font-size="10">CLI + Bench</text>
+  <rect x="820" y="216" width="112" height="28" rx="5" fill="#1a2232" stroke="#334155"/>
+  <text x="876" y="234" text-anchor="middle" fill="#e2e8f0" font-family="ui-monospace,Consolas,monospace" font-size="10">Web Inspector</text>
+  <rect x="820" y="252" width="112" height="28" rx="5" fill="#1a2232" stroke="#334155"/>
+  <text x="876" y="270" text-anchor="middle" fill="#e2e8f0" font-family="ui-monospace,Consolas,monospace" font-size="10">Python RLM SDK</text>
+  <text x="876" y="298" text-anchor="middle" fill="#94a3b8" font-family="ui-monospace,Consolas,monospace" font-size="8.8">REST API :7420</text>
+
+  <!-- Bottom Row: Sleep-Time Consolidation -->
+  <rect x="242" y="336" width="524" height="66" rx="10" fill="#1c1810" stroke="#fbbf24" stroke-opacity="0.5" stroke-width="1.3"/>
+  <text x="504" y="359" text-anchor="middle" fill="#fbbf24" font-family="-apple-system,Segoe UI,sans-serif" font-size="12.5" font-weight="700">Sleep-Time Consolidation Daemon (arXiv:2504.13171)</text>
+  <text x="504" y="378" text-anchor="middle" fill="#fde68a" font-family="ui-monospace,Consolas,monospace" font-size="9.6">LSM Compaction · LCP Exact Duplicate Scan · Frontmatter Version Override Detection</text>
+  <text x="504" y="393" text-anchor="middle" fill="#94a3b8" font-family="ui-monospace,Consolas,monospace" font-size="9.2">Obsidian-Compatible Living Wiki Export · Optional Offline Page Summaries</text>
+
+  <!-- Bidirectional arrows between Sleep and .pvm -->
+  <line x1="365" y1="310" x2="365" y2="336" stroke="#fbbf24" stroke-width="1.4" stroke-dasharray="3 3"/>
+  <line x1="649" y1="310" x2="649" y2="336" stroke="#fbbf24" stroke-width="1.4" stroke-dasharray="3 3"/>
+
+  <!-- Bottom hairline -->
+  <rect x="34" y="416" width="912" height="2" rx="1" fill="url(#accentGrad)" opacity="0.45"/>
+</svg>

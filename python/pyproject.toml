@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pagevm"
+version = "0.1.0"
+description = "Zero-dependency Python SDK and RLM recursive workspace for PageVM (Virtual Memory for LLMs)."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+keywords = ["llm", "rag", "fm-index", "rlm", "memr3", "mcp", "virtual-memory"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+[project.urls]
+Homepage = "https://github.com/yichen11818/pagevm"
+Repository = "https://github.com/yichen11818/pagevm"

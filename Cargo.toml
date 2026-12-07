@@ -1,0 +1,39 @@
+[package]
+name = "pagevm"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.78"
+authors = ["yichen11818"]
+description = "Virtual Memory for LLMs — Zero-chunk, zero-vector knowledge engine powered by compressed FM-Index, native structural page tables, MemR³ evidence-gap GC, RLM recursion, and sleep-time consolidation."
+license = "MIT"
+repository = "https://github.com/yichen11818/pagevm"
+homepage = "https://github.com/yichen11818/pagevm"
+keywords = ["llm", "rag", "fm-index", "mcp", "virtual-memory"]
+categories = ["command-line-utilities", "text-processing", "algorithms", "compression"]
+
+[lib]
+name = "pagevm"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pagevm"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.5", features = ["derive", "env"] }
+colored = "2.1"
+crc32fast = "1.4"
+flate2 = "1.0"
+ignore = "0.4"
+regex = "1.11"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+tiny_http = "0.12"
+ureq = { version = "2.12", features = ["json"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

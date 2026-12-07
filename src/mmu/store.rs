@@ -1,0 +1,1786 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{BufReader, BufWriter};
+use std::path::{Path, PathBuf};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use ignore::WalkBuilder;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::error::{PageVmError, Result};
+use crate::index::FmIndex;
+use crate::mmu::page_table::{
+    CrossRef, DocEntry, PageEntry, Segment, SegmentMeta, LINE_ANCHOR_STRIDE,
+};
+use crate::mmu::parser::parse_document;
+
+pub const MANIFEST_FILE: &str = "manifest.json";
+pub const SLEEP_CACHE_FILE: &str = "sleep_state.json";
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    format!("{:x}", h.finalize())
+}
+
+fn is_probably_binary(bytes: &[u8]) -> bool {
+    let check_len = bytes.len().min(4096);
+    if check_len == 0 {
+        return false;
+    }
+    let slice = &bytes[..check_len];
+    if slice.contains(&0) {
+        return true;
+    }
+    // Check UTF-8 validity allowing truncated multi-byte character at buffer end.
+    match std::str::from_utf8(slice) {
+        Ok(_) => false,
+        Err(e) => e.error_len().is_some(),
+    }
+}
+
+fn normalize_rel_path(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManifestDocRef {
+    pub segment_id: u64,
+    pub doc_id: u32,
+    pub sha256: String,
+    pub byte_len: u32,
+    pub mtime_unix: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Manifest {
+    pub version: u32,
+    pub created_unix: u64,
+    pub updated_unix: u64,
+    pub next_segment_id: u64,
+    pub sa_rate: u32,
+    pub isa_rate: u32,
+    pub segments: Vec<String>,
+    /// Superseded or deleted `(segment_id, doc_id)` pairs awaiting sleep-time compaction.
+    pub tombstones: Vec<(u64, u32)>,
+    /// Active documents keyed by normalized relative path.
+    pub docs: BTreeMap<String, ManifestDocRef>,
+}
+
+impl Default for Manifest {
+    fn default() -> Self {
+        let now = now_unix();
+        Self {
+            version: 1,
+            created_unix: now,
+            updated_unix: now,
+            next_segment_id: 0,
+            sa_rate: 32,
+            isa_rate: 64,
+            segments: Vec::new(),
+            tombstones: Vec::new(),
+            docs: BTreeMap::new(),
+        }
+    }
+}
+
+/// Optional offline artifacts written by `pagevm sleep`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SleepState {
+    pub last_sleep_unix: u64,
+    /// Optional concise summary per page virtual address (`doc#pN -> summary`).
+    pub page_summaries: BTreeMap<String, String>,
+    /// Detected version-override or conflict notices across documents.
+    pub conflicts: Vec<ConflictNotice>,
+    /// Generated wiki files relative to `<store>/wiki/`.
+    pub wiki_files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConflictNotice {
+    pub kind: String, // "version_override" | "duplicate_block" | "semantic_conflict"
+    pub docs: Vec<String>,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct IndexOptions {
+    pub sa_rate: u32,
+    pub isa_rate: u32,
+    pub max_file_bytes: usize,
+    pub prune_deleted: bool,
+    pub detect_dupes_min_len: Option<usize>,
+    pub respect_gitignore: bool,
+}
+
+impl Default for IndexOptions {
+    fn default() -> Self {
+        Self {
+            sa_rate: 32,
+            isa_rate: 64,
+            max_file_bytes: 32 * 1024 * 1024,
+            prune_deleted: false,
+            detect_dupes_min_len: Some(120),
+            respect_gitignore: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IndexReport {
+    pub added: usize,
+    pub updated: usize,
+    pub unchanged: usize,
+    pub pruned: usize,
+    pub skipped_binary: usize,
+    pub skipped_too_large: usize,
+    pub raw_bytes_indexed: u64,
+    pub segment_bytes_written: u64,
+    pub elapsed_ms: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoreStats {
+    pub store_path: String,
+    pub segment_count: usize,
+    pub live_docs: usize,
+    pub tombstoned_docs: usize,
+    pub total_pages: usize,
+    pub total_lines: u64,
+    pub total_est_tokens: u64,
+    pub live_raw_bytes: u64,
+    pub total_pvm_bytes: u64,
+    pub fm_index_bytes: u64,
+    pub wavelet_bytes: u64,
+    pub sampled_sa_bytes: u64,
+    pub sampled_isa_bytes: u64,
+    pub page_table_compressed_bytes: u64,
+    pub compression_ratio: f64,
+    pub fm_only_ratio: f64,
+    pub sa_rate: u32,
+    pub isa_rate: u32,
+    pub repeated_blocks: usize,
+    pub cached_summaries: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HitLocation {
+    pub doc_path: String,
+    pub page_addr: String,
+    pub page_title: String,
+    pub page_kind: String,
+    pub byte_offset: u32,
+    pub line: u32,
+    pub col: u32,
+    pub snippet: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PageSearchHit {
+    pub page_addr: String,
+    pub doc_path: String,
+    pub title: String,
+    pub kind: String,
+    pub depth: u8,
+    pub line_start: u32,
+    pub line_end: u32,
+    pub est_tokens: u32,
+    pub score: f64,
+    pub matched_terms: Vec<String>,
+    pub total_hits: u32,
+    pub sample_lines: Vec<u32>,
+    pub snippet: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuoteVerification {
+    pub verified: bool,
+    pub exact_match_count: u32,
+    pub locations: Vec<HitLocation>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResolvedDuplicate {
+    pub length: u32,
+    pub count: u32,
+    pub preview: String,
+    pub occurrences: Vec<(String, String, u32)>, // (doc_path, page_addr, line)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LinkSummary {
+    pub doc_path: String,
+    pub outgoing: Vec<CrossRef>,
+    pub incoming: Vec<CrossRef>,
+}
+
+/// LSM-style multi-segment Virtual Memory Store backed by checksummed `.pvm` FM-Index files.
+pub struct VmStore {
+    root_dir: PathBuf,
+    manifest: Manifest,
+    segments: Vec<Segment>,
+    tombstone_set: HashSet<(u64, u32)>,
+    sleep_state: SleepState,
+}
+
+impl VmStore {
+    pub fn open(store_dir: impl AsRef<Path>) -> Result<Self> {
+        let root_dir = store_dir.as_ref().to_path_buf();
+        let manifest_path = root_dir.join(MANIFEST_FILE);
+        if !manifest_path.exists() {
+            return Err(PageVmError::NotFound(format!(
+                "no PageVM store found at {} (run `pagevm index <path>` first)",
+                root_dir.display()
+            )));
+        }
+        let manifest: Manifest = serde_json::from_slice(&fs::read(&manifest_path)?)?;
+        let tombstone_set: HashSet<(u64, u32)> = manifest.tombstones.iter().copied().collect();
+
+        let mut segments = Vec::with_capacity(manifest.segments.len());
+        for seg_name in &manifest.segments {
+            let seg_path = root_dir.join(seg_name);
+            let f = File::open(&seg_path)?;
+            let seg = Segment::read_pvm(BufReader::new(f))?;
+            segments.push(seg);
+        }
+
+        let sleep_path = root_dir.join(SLEEP_CACHE_FILE);
+        let sleep_state = if sleep_path.exists() {
+            serde_json::from_slice(&fs::read(&sleep_path)?).unwrap_or_default()
+        } else {
+            SleepState::default()
+        };
+
+        Ok(Self {
+            root_dir,
+            manifest,
+            segments,
+            tombstone_set,
+            sleep_state,
+        })
+    }
+
+    pub fn open_or_create(
+        store_dir: impl AsRef<Path>,
+        sa_rate: u32,
+        isa_rate: u32,
+    ) -> Result<Self> {
+        let root_dir = store_dir.as_ref().to_path_buf();
+        if root_dir.join(MANIFEST_FILE).exists() {
+            return Self::open(root_dir);
+        }
+        fs::create_dir_all(&root_dir)?;
+        let manifest = Manifest {
+            sa_rate: sa_rate.max(1).next_power_of_two(),
+            isa_rate: isa_rate.max(1).next_power_of_two(),
+            ..Manifest::default()
+        };
+        let store = Self {
+            root_dir,
+            manifest,
+            segments: Vec::new(),
+            tombstone_set: HashSet::new(),
+            sleep_state: SleepState::default(),
+        };
+        store.save_manifest()?;
+        Ok(store)
+    }
+
+    pub fn root_dir(&self) -> &Path {
+        &self.root_dir
+    }
+
+    pub fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+
+    pub fn sleep_state(&self) -> &SleepState {
+        &self.sleep_state
+    }
+
+    pub fn sleep_state_mut(&mut self) -> &mut SleepState {
+        &mut self.sleep_state
+    }
+
+    pub fn save_sleep_state(&self) -> Result<()> {
+        let p = self.root_dir.join(SLEEP_CACHE_FILE);
+        let tmp = self.root_dir.join("sleep_state.json.tmp");
+        fs::write(&tmp, serde_json::to_vec_pretty(&self.sleep_state)?)?;
+        fs::rename(&tmp, &p)?;
+        Ok(())
+    }
+
+    fn save_manifest(&self) -> Result<()> {
+        let p = self.root_dir.join(MANIFEST_FILE);
+        let tmp = self.root_dir.join("manifest.json.tmp");
+        fs::write(&tmp, serde_json::to_vec_pretty(&self.manifest)?)?;
+        fs::rename(&tmp, &p)?;
+        Ok(())
+    }
+
+    #[inline]
+    fn is_live(&self, seg_id: u64, doc_id: u32) -> bool {
+        !self.tombstone_set.contains(&(seg_id, doc_id))
+    }
+
+    /// Incrementally index a file or directory into a new checksummed `.pvm` segment.
+    pub fn index_path(
+        &mut self,
+        source: impl AsRef<Path>,
+        opts: &IndexOptions,
+    ) -> Result<IndexReport> {
+        let t0 = Instant::now();
+        let source = source.as_ref();
+        if !source.exists() {
+            return Err(PageVmError::NotFound(format!(
+                "input path does not exist: {}",
+                source.display()
+            )));
+        }
+
+        let mut report = IndexReport {
+            added: 0,
+            updated: 0,
+            unchanged: 0,
+            pruned: 0,
+            skipped_binary: 0,
+            skipped_too_large: 0,
+            raw_bytes_indexed: 0,
+            segment_bytes_written: 0,
+            elapsed_ms: 0.0,
+        };
+
+        let store_canon = fs::canonicalize(&self.root_dir).ok();
+        let mut seen_paths = HashSet::new();
+        let mut pending: Vec<(String, Vec<u8>, String, u64)> = Vec::new();
+
+        let mut candidates: Vec<(String, PathBuf)> = Vec::new();
+        if source.is_file() {
+            let name = source
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "document".to_string());
+            candidates.push((name, source.to_path_buf()));
+        } else {
+            let mut wb = WalkBuilder::new(source);
+            wb.hidden(true)
+                .require_git(false)
+                .git_ignore(opts.respect_gitignore)
+                .git_global(opts.respect_gitignore)
+                .git_exclude(opts.respect_gitignore);
+            for entry in wb.build().flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                if let Some(ref sc) = store_canon {
+                    if let Ok(pc) = fs::canonicalize(path) {
+                        if pc.starts_with(sc) {
+                            continue;
+                        }
+                    }
+                }
+                if path.extension().and_then(|s| s.to_str()) == Some("pvm") {
+                    continue;
+                }
+                let rel = path.strip_prefix(source).unwrap_or(path);
+                let rel_str = normalize_rel_path(rel);
+                if rel_str.starts_with(".git/") || rel_str.starts_with(".pagevm/") {
+                    continue;
+                }
+                candidates.push((rel_str, path.to_path_buf()));
+            }
+            candidates.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+
+        for (rel_str, full_path) in candidates {
+            let meta = match fs::metadata(&full_path) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if meta.len() as usize > opts.max_file_bytes {
+                report.skipped_too_large += 1;
+                continue;
+            }
+            let bytes = match fs::read(&full_path) {
+                Ok(b) => b,
+                Err(_) => continue,
+            };
+            if is_probably_binary(&bytes) {
+                report.skipped_binary += 1;
+                continue;
+            }
+            seen_paths.insert(rel_str.clone());
+            let hash = sha256_hex(&bytes);
+            if let Some(existing) = self.manifest.docs.get(&rel_str) {
+                if existing.sha256 == hash {
+                    report.unchanged += 1;
+                    continue;
+                }
+                report.updated += 1;
+            } else {
+                report.added += 1;
+            }
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            report.raw_bytes_indexed += bytes.len() as u64;
+            pending.push((rel_str, bytes, hash, mtime));
+        }
+
+        if opts.prune_deleted && source.is_dir() {
+            let to_delete: Vec<String> = self
+                .manifest
+                .docs
+                .keys()
+                .filter(|k| !seen_paths.contains(*k))
+                .cloned()
+                .collect();
+            for k in to_delete {
+                if let Some(old) = self.manifest.docs.remove(&k) {
+                    let key = (old.segment_id, old.doc_id);
+                    if self.tombstone_set.insert(key) {
+                        self.manifest.tombstones.push(key);
+                    }
+                    report.pruned += 1;
+                }
+            }
+        }
+
+        if !pending.is_empty() {
+            let seg_bytes = self.append_segment(
+                pending,
+                opts.sa_rate,
+                opts.isa_rate,
+                opts.detect_dupes_min_len,
+            )?;
+            report.segment_bytes_written = seg_bytes;
+        } else if report.pruned > 0 {
+            self.manifest.updated_unix = now_unix();
+            self.save_manifest()?;
+        }
+
+        report.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        Ok(report)
+    }
+
+    /// Add or update a single in-memory document via a lightweight LSM delta segment.
+    pub fn upsert_document(&mut self, rel_path: &str, bytes: &[u8]) -> Result<bool> {
+        let norm = normalize_rel_path(Path::new(rel_path));
+        let hash = sha256_hex(bytes);
+        if let Some(existing) = self.manifest.docs.get(&norm) {
+            if existing.sha256 == hash {
+                return Ok(false);
+            }
+        }
+        let sa_rate = self.manifest.sa_rate;
+        let isa_rate = self.manifest.isa_rate;
+        self.append_segment(
+            vec![(norm, bytes.to_vec(), hash, now_unix())],
+            sa_rate,
+            isa_rate,
+            None,
+        )?;
+        Ok(true)
+    }
+
+    /// Tombstone a document by path (reclaimed during `compact()` / `pagevm sleep`).
+    pub fn delete_document(&mut self, rel_path: &str) -> Result<bool> {
+        let norm = normalize_rel_path(Path::new(rel_path));
+        if let Some(old) = self.manifest.docs.remove(&norm) {
+            let key = (old.segment_id, old.doc_id);
+            if self.tombstone_set.insert(key) {
+                self.manifest.tombstones.push(key);
+            }
+            self.manifest.updated_unix = now_unix();
+            self.save_manifest()?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn append_segment(
+        &mut self,
+        items: Vec<(String, Vec<u8>, String, u64)>,
+        sa_rate: u32,
+        isa_rate: u32,
+        detect_dupes_min_len: Option<usize>,
+    ) -> Result<u64> {
+        let seg_id = self.manifest.next_segment_id;
+        let slices: Vec<&[u8]> = items.iter().map(|(_, b, _, _)| b.as_slice()).collect();
+        let (fm, fm_starts, repeated_blocks) =
+            FmIndex::build_from_docs(&slices, sa_rate, isa_rate, detect_dupes_min_len)?;
+
+        let mut docs = Vec::with_capacity(items.len());
+        let mut raw_bytes = 0u64;
+        for (idx, (path, bytes, hash, mtime)) in items.into_iter().enumerate() {
+            let parsed = parse_document(&path, &bytes);
+            raw_bytes += bytes.len() as u64;
+            docs.push(DocEntry {
+                doc_id: idx as u32,
+                path,
+                language: parsed.language,
+                sha256: hash,
+                fm_start: fm_starts[idx],
+                byte_len: bytes.len() as u32,
+                line_count: parsed.line_count,
+                est_tokens: parsed.est_tokens,
+                mtime_unix: mtime,
+                metadata: parsed.metadata,
+                pages: parsed.pages,
+                refs: parsed.refs,
+                line_anchors: parsed.line_anchors,
+            });
+        }
+
+        let meta = SegmentMeta {
+            segment_id: seg_id,
+            created_unix: now_unix(),
+            raw_bytes,
+            docs,
+            repeated_blocks,
+        };
+
+        let seg_filename = format!("seg_{seg_id:06}.pvm");
+        let seg_path = self.root_dir.join(&seg_filename);
+        let tmp_path = self.root_dir.join(format!("{seg_filename}.tmp"));
+        let (file_bytes, meta_compressed_bytes, fm_serialized_bytes) = {
+            let f = File::create(&tmp_path)?;
+            let mut bw = BufWriter::new(f);
+            Segment::write_pvm(&meta, &fm, &mut bw)?
+        };
+        fs::rename(&tmp_path, &seg_path)?;
+
+        // Update manifest tombstones for superseded versions.
+        for d in &meta.docs {
+            if let Some(old) = self.manifest.docs.insert(
+                d.path.clone(),
+                ManifestDocRef {
+                    segment_id: seg_id,
+                    doc_id: d.doc_id,
+                    sha256: d.sha256.clone(),
+                    byte_len: d.byte_len,
+                    mtime_unix: d.mtime_unix,
+                },
+            ) {
+                let key = (old.segment_id, old.doc_id);
+                if self.tombstone_set.insert(key) {
+                    self.manifest.tombstones.push(key);
+                }
+            }
+        }
+
+        self.manifest.segments.push(seg_filename);
+        self.manifest.next_segment_id += 1;
+        self.manifest.updated_unix = now_unix();
+        self.save_manifest()?;
+
+        self.segments.push(Segment {
+            meta,
+            fm,
+            file_bytes,
+            meta_compressed_bytes,
+            fm_serialized_bytes,
+        });
+
+        Ok(file_bytes)
+    }
+
+    /// Merge all active LSM segments into a single fresh compressed `.pvm` self-index,
+    /// stripping tombstones and recomputing cross-corpus LCP repeated blocks.
+    /// Reconstructs every live document straight from the compressed BWT (original files not needed).
+    pub fn compact(&mut self, min_dupe_len: usize) -> Result<(usize, u64, u64)> {
+        let old_seg_count = self.segments.len();
+        let old_bytes: u64 = self.segments.iter().map(|s| s.file_bytes).sum();
+        if old_seg_count == 0 {
+            return Ok((0, 0, 0));
+        }
+
+        let mut live_items: Vec<(String, Vec<u8>, String, u64)> =
+            Vec::with_capacity(self.manifest.docs.len());
+        let doc_paths: Vec<String> = self.manifest.docs.keys().cloned().collect();
+        for path in doc_paths {
+            if let Some((seg, doc)) = self.find_live_doc(&path) {
+                let bytes = seg
+                    .fm
+                    .extract_range(doc.fm_start, doc.fm_start + doc.byte_len);
+                live_items.push((doc.path.clone(), bytes, doc.sha256.clone(), doc.mtime_unix));
+            }
+        }
+
+        let old_files = self.manifest.segments.clone();
+        let sa_rate = self.manifest.sa_rate;
+        let isa_rate = self.manifest.isa_rate;
+
+        if live_items.is_empty() {
+            self.segments.clear();
+            self.manifest.segments.clear();
+            self.manifest.tombstones.clear();
+            self.tombstone_set.clear();
+            self.manifest.docs.clear();
+            self.manifest.updated_unix = now_unix();
+            self.save_manifest()?;
+            for f in old_files {
+                let _ = fs::remove_file(self.root_dir.join(f));
+            }
+            return Ok((old_seg_count, old_bytes, 0));
+        }
+
+        let new_seg_id = self.manifest.next_segment_id;
+        let slices: Vec<&[u8]> = live_items.iter().map(|(_, b, _, _)| b.as_slice()).collect();
+        let (fm, fm_starts, repeated_blocks) =
+            FmIndex::build_from_docs(&slices, sa_rate, isa_rate, Some(min_dupe_len))?;
+
+        let mut docs = Vec::with_capacity(live_items.len());
+        let mut raw_bytes = 0u64;
+        for (idx, (path, bytes, hash, mtime)) in live_items.into_iter().enumerate() {
+            let parsed = parse_document(&path, &bytes);
+            raw_bytes += bytes.len() as u64;
+            docs.push(DocEntry {
+                doc_id: idx as u32,
+                path,
+                language: parsed.language,
+                sha256: hash,
+                fm_start: fm_starts[idx],
+                byte_len: bytes.len() as u32,
+                line_count: parsed.line_count,
+                est_tokens: parsed.est_tokens,
+                mtime_unix: mtime,
+                metadata: parsed.metadata,
+                pages: parsed.pages,
+                refs: parsed.refs,
+                line_anchors: parsed.line_anchors,
+            });
+        }
+
+        let meta = SegmentMeta {
+            segment_id: new_seg_id,
+            created_unix: now_unix(),
+            raw_bytes,
+            docs,
+            repeated_blocks,
+        };
+        let new_filename = format!("seg_{new_seg_id:06}.pvm");
+        let tmp_path = self.root_dir.join(format!("{new_filename}.tmp"));
+        let final_path = self.root_dir.join(&new_filename);
+        let (file_bytes, meta_compressed_bytes, fm_serialized_bytes) = {
+            let f = File::create(&tmp_path)?;
+            let mut bw = BufWriter::new(f);
+            Segment::write_pvm(&meta, &fm, &mut bw)?
+        };
+        fs::rename(&tmp_path, &final_path)?;
+
+        let mut new_doc_map = BTreeMap::new();
+        for d in &meta.docs {
+            new_doc_map.insert(
+                d.path.clone(),
+                ManifestDocRef {
+                    segment_id: new_seg_id,
+                    doc_id: d.doc_id,
+                    sha256: d.sha256.clone(),
+                    byte_len: d.byte_len,
+                    mtime_unix: d.mtime_unix,
+                },
+            );
+        }
+
+        self.manifest.docs = new_doc_map;
+        self.manifest.segments = vec![new_filename];
+        self.manifest.tombstones.clear();
+        self.tombstone_set.clear();
+        self.manifest.next_segment_id += 1;
+        self.manifest.updated_unix = now_unix();
+        self.save_manifest()?;
+
+        self.segments = vec![Segment {
+            meta,
+            fm,
+            file_bytes,
+            meta_compressed_bytes,
+            fm_serialized_bytes,
+        }];
+
+        for f in old_files {
+            let _ = fs::remove_file(self.root_dir.join(f));
+        }
+
+        Ok((old_seg_count, old_bytes, file_bytes))
+    }
+
+    pub fn live_docs(&self) -> Vec<&DocEntry> {
+        let mut out = Vec::with_capacity(self.manifest.docs.len());
+        for seg in &self.segments {
+            for d in &seg.meta.docs {
+                if self.is_live(seg.meta.segment_id, d.doc_id) {
+                    out.push(d);
+                }
+            }
+        }
+        out.sort_by(|a, b| a.path.cmp(&b.path));
+        out
+    }
+
+    fn find_live_doc(&self, doc_path: &str) -> Option<(&Segment, &DocEntry)> {
+        let norm = normalize_rel_path(Path::new(doc_path));
+        let mref = self.manifest.docs.get(&norm)?;
+        let seg = self
+            .segments
+            .iter()
+            .find(|s| s.meta.segment_id == mref.segment_id)?;
+        let doc = seg.meta.docs.get(mref.doc_id as usize)?;
+        Some((seg, doc))
+    }
+
+    /// Resolve a virtual address like `path/to/file.md#p3` (or bare `path/to/file.md` -> `#p0`).
+    pub fn resolve_page(&self, page_addr: &str) -> Result<(&Segment, &DocEntry, &PageEntry)> {
+        let (doc_part, pid) = if let Some((left, right)) = page_addr.rsplit_once("#p") {
+            let id = right.parse::<u32>().map_err(|_| {
+                PageVmError::InvalidQuery(format!("invalid page address: {page_addr}"))
+            })?;
+            (left, id)
+        } else {
+            (page_addr, 0)
+        };
+        let (seg, doc) = self
+            .find_live_doc(doc_part)
+            .ok_or_else(|| PageVmError::NotFound(format!("document not found: {doc_part}")))?;
+        let page = doc
+            .pages
+            .get(pid as usize)
+            .ok_or_else(|| PageVmError::NotFound(format!("page not found: {page_addr}")))?;
+        Ok((seg, doc, page))
+    }
+
+    /// Losslessly read a complete document directly from the compressed FM-Index.
+    pub fn read_doc(&self, doc_path: &str) -> Result<String> {
+        let (seg, doc) = self
+            .find_live_doc(doc_path)
+            .ok_or_else(|| PageVmError::NotFound(format!("document not found: {doc_path}")))?;
+        let bytes = seg
+            .fm
+            .extract_range(doc.fm_start, doc.fm_start + doc.byte_len);
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// Losslessly read a complete structural page (`doc#pN`) directly from the compressed FM-Index.
+    pub fn read_page(&self, page_addr: &str) -> Result<(PageEntry, String)> {
+        let (seg, doc, page) = self.resolve_page(page_addr)?;
+        let bytes = seg
+            .fm
+            .extract_range(doc.fm_start + page.byte_start, doc.fm_start + page.byte_end);
+        Ok((page.clone(), String::from_utf8_lossy(&bytes).into_owned()))
+    }
+
+    /// Losslessly read 1-indexed inclusive line range `[line_start, line_end]` from a document.
+    pub fn read_lines(&self, doc_path: &str, line_start: u32, line_end: u32) -> Result<String> {
+        let (seg, doc) = self
+            .find_live_doc(doc_path)
+            .ok_or_else(|| PageVmError::NotFound(format!("document not found: {doc_path}")))?;
+        let start = line_start.max(1);
+        let end = line_end.max(start);
+
+        let (base_byte, base_line, end_byte) = if !doc.line_anchors.is_empty() {
+            let start_anchor = ((start - 1) / LINE_ANCHOR_STRIDE) as usize;
+            let s_idx = start_anchor.min(doc.line_anchors.len() - 1);
+            let b_start = doc.line_anchors[s_idx];
+            let l_start = (s_idx as u32) * LINE_ANCHOR_STRIDE + 1;
+            let end_anchor = (end / LINE_ANCHOR_STRIDE) as usize + 1;
+            let b_end = if end_anchor < doc.line_anchors.len() {
+                doc.line_anchors[end_anchor]
+            } else {
+                doc.byte_len
+            };
+            (b_start, l_start, b_end)
+        } else {
+            let mut best = &doc.pages[0];
+            for p in &doc.pages[1..] {
+                if p.line_start <= start
+                    && p.line_end >= end
+                    && (p.byte_end - p.byte_start) < (best.byte_end - best.byte_start)
+                {
+                    best = p;
+                }
+            }
+            (best.byte_start, best.line_start, best.byte_end)
+        };
+        let bytes = seg
+            .fm
+            .extract_range(doc.fm_start + base_byte, doc.fm_start + end_byte);
+        let text = String::from_utf8_lossy(&bytes);
+        let mut out = String::new();
+        for (i, line) in text.lines().enumerate() {
+            let ln = base_line + i as u32;
+            if ln > end {
+                break;
+            }
+            if ln >= start {
+                out.push_str(&format!("{ln:>5} | {line}\n"));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Exact byte-slice peek around a document offset directly from the compressed FM-Index.
+    pub fn peek(&self, doc_path: &str, byte_offset: u32, radius: u32) -> Result<String> {
+        let (seg, doc) = self
+            .find_live_doc(doc_path)
+            .ok_or_else(|| PageVmError::NotFound(format!("document not found: {doc_path}")))?;
+        let rel_start = byte_offset.saturating_sub(radius).min(doc.byte_len);
+        let rel_end = byte_offset.saturating_add(radius).min(doc.byte_len);
+        let bytes = seg
+            .fm
+            .extract_range(doc.fm_start + rel_start, doc.fm_start + rel_end);
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// Compute exact `(line, col)` and a crisp readable snippet for a hit at `(seg, doc, rel_offset)`.
+    fn build_hit_location(
+        seg: &Segment,
+        doc: &DocEntry,
+        rel_offset: u32,
+        match_len: u32,
+        ctx_bytes: u32,
+    ) -> HitLocation {
+        let page = doc.deepest_page_at(rel_offset);
+        // Pick the closest preceding anchor (either enclosing page start or sparse 32-line anchor).
+        let (anchor_byte, anchor_line) = if !doc.line_anchors.is_empty() {
+            let idx = doc
+                .line_anchors
+                .partition_point(|&off| off <= rel_offset)
+                .saturating_sub(1);
+            let ab = doc.line_anchors[idx];
+            let al = (idx as u32) * LINE_ANCHOR_STRIDE + 1;
+            if ab >= page.byte_start {
+                (ab, al)
+            } else {
+                (page.byte_start, page.line_start)
+            }
+        } else {
+            (page.byte_start, page.line_start)
+        };
+        let prefix = seg
+            .fm
+            .extract_range(doc.fm_start + anchor_byte, doc.fm_start + rel_offset);
+        let nl_count = prefix.iter().filter(|&&b| b == b'\n').count() as u32;
+        let line = anchor_line + nl_count;
+        let last_nl = prefix.iter().rposition(|&b| b == b'\n');
+        let col = match last_nl {
+            Some(pos) => (prefix.len() - pos) as u32,
+            None => (prefix.len() + 1) as u32,
+        };
+
+        let s_start = rel_offset.saturating_sub(ctx_bytes);
+        let s_end = (rel_offset + match_len + ctx_bytes).min(doc.byte_len);
+        let raw_snip = seg
+            .fm
+            .extract_range(doc.fm_start + s_start, doc.fm_start + s_end);
+        let snippet = trim_to_valid_utf8_snippet(&raw_snip);
+
+        HitLocation {
+            doc_path: doc.path.clone(),
+            page_addr: page.addr.clone(),
+            page_title: page.title.clone(),
+            page_kind: page.kind.as_str().to_string(),
+            byte_offset: rel_offset,
+            line,
+            col,
+            snippet,
+        }
+    }
+
+    /// Exact `O(|pattern|)` occurrence count across live documents.
+    pub fn count(&self, pattern: &str, case_insensitive: bool) -> u32 {
+        let pat = pattern.as_bytes();
+        if pat.is_empty() {
+            return 0;
+        }
+        let mut total = 0u32;
+        for seg in &self.segments {
+            let seg_has_tombstones = self
+                .tombstone_set
+                .iter()
+                .any(|&(sid, _)| sid == seg.meta.segment_id);
+            if !case_insensitive && !seg_has_tombstones {
+                total = total.saturating_add(seg.fm.count(pat));
+            } else {
+                let (cnt, _) = if case_insensitive {
+                    seg.fm.locate_case_insensitive(pat, 0)
+                } else {
+                    (seg.fm.count(pat), Vec::new())
+                };
+                if !seg_has_tombstones {
+                    total = total.saturating_add(cnt);
+                } else {
+                    let offsets = if case_insensitive {
+                        seg.fm.locate_case_insensitive(pat, cnt as usize).1
+                    } else {
+                        seg.fm.locate(pat, cnt as usize)
+                    };
+                    for off in offsets {
+                        if let Some((di, _)) = seg.resolve_offset(off) {
+                            let d = &seg.meta.docs[di];
+                            if self.is_live(seg.meta.segment_id, d.doc_id) {
+                                total += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        total
+    }
+
+    /// Locate up to `limit` exact (or ASCII case-insensitive) occurrences with line/page metadata.
+    pub fn locate(
+        &self,
+        pattern: &str,
+        case_insensitive: bool,
+        limit: usize,
+        ctx_bytes: u32,
+    ) -> (u32, Vec<HitLocation>) {
+        let pat = pattern.as_bytes();
+        if pat.is_empty() || limit == 0 {
+            return (0, Vec::new());
+        }
+        let total = self.count(pattern, case_insensitive);
+        let mut out = Vec::new();
+        for seg in &self.segments {
+            if out.len() >= limit {
+                break;
+            }
+            let remaining = limit - out.len();
+            // Request slightly more if segment contains tombstones.
+            let seg_has_tomb = self
+                .tombstone_set
+                .iter()
+                .any(|&(sid, _)| sid == seg.meta.segment_id);
+            let fetch = if seg_has_tomb {
+                remaining * 4 + 32
+            } else {
+                remaining
+            };
+            let offsets = if case_insensitive {
+                seg.fm.locate_case_insensitive(pat, fetch).1
+            } else {
+                seg.fm.locate(pat, fetch)
+            };
+            for off in offsets {
+                if out.len() >= limit {
+                    break;
+                }
+                if let Some((di, rel)) = seg.resolve_offset(off) {
+                    let doc = &seg.meta.docs[di];
+                    if !self.is_live(seg.meta.segment_id, doc.doc_id) {
+                        continue;
+                    }
+                    out.push(Self::build_hit_location(
+                        seg,
+                        doc,
+                        rel,
+                        pat.len() as u32,
+                        ctx_bytes,
+                    ));
+                }
+            }
+        }
+        (total, out)
+    }
+
+    /// Zero-vector, zero-chunk structural page ranking powered by FM-Index backward search.
+    /// Supports quoted exact phrases, code identifiers, English words, and CJK substrings/bigrams.
+    pub fn search_pages(
+        &self,
+        query: &str,
+        case_insensitive: bool,
+        limit: usize,
+    ) -> Vec<PageSearchHit> {
+        let terms = extract_query_terms(query);
+        if terms.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+
+        let live_doc_count = self.manifest.docs.len().max(1) as f64;
+        let total_pages: usize = self.live_docs().iter().map(|d| d.pages.len()).sum();
+        let num_pages = total_pages.max(1) as f64;
+
+        struct Acc {
+            seg_idx: usize,
+            doc_idx: usize,
+            page_id: u32,
+            score: f64,
+            matched_terms: HashSet<String>,
+            total_hits: u32,
+            first_rel_offset: u32,
+            first_match_len: u32,
+            sample_offsets: Vec<u32>,
+        }
+        let mut scores: HashMap<(u64, u32, u32), Acc> = HashMap::new();
+
+        for (term, is_phrase, weight) in &terms {
+            let pat = term.as_bytes();
+            let raw_cnt = self.count(term, case_insensitive);
+            if raw_cnt == 0 {
+                continue;
+            }
+            // Inverse corpus frequency (BM25-inspired).
+            let idf = ((num_pages + 1.0) / (raw_cnt as f64 + 1.0)).ln().max(0.25)
+                + (live_doc_count.ln().max(1.0) * 0.15);
+            let phrase_boost = if *is_phrase { 2.4 } else { 1.0 };
+            let len_boost = (term.chars().count() as f64).sqrt().clamp(1.0, 2.8);
+            let term_base = idf * phrase_boost * len_boost * weight;
+
+            // Cap per-term hits so ultra-common tokens don't stall scoring.
+            let per_term_cap = 600usize;
+            type PageKey = (u64, u32, u32);
+            type PageTf = (usize, usize, u32, Vec<u32>);
+            let mut per_page_tf: HashMap<PageKey, PageTf> = HashMap::new();
+
+            let mut collected = 0usize;
+            for (seg_idx, seg) in self.segments.iter().enumerate() {
+                if collected >= per_term_cap {
+                    break;
+                }
+                let take = per_term_cap - collected;
+                let offsets = if case_insensitive {
+                    seg.fm.locate_case_insensitive(pat, take).1
+                } else {
+                    seg.fm.locate(pat, take)
+                };
+                for off in offsets {
+                    if let Some((doc_idx, rel)) = seg.resolve_offset(off) {
+                        let doc = &seg.meta.docs[doc_idx];
+                        if !self.is_live(seg.meta.segment_id, doc.doc_id) {
+                            continue;
+                        }
+                        let page = doc.deepest_page_at(rel);
+                        let key = (seg.meta.segment_id, doc.doc_id, page.local_id);
+                        let e = per_page_tf
+                            .entry(key)
+                            .or_insert_with(|| (seg_idx, doc_idx, page.local_id, Vec::new()));
+                        e.3.push(rel);
+                        collected += 1;
+                        if collected >= per_term_cap {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            for (key, (seg_idx, doc_idx, page_id, rels)) in per_page_tf {
+                let doc = &self.segments[seg_idx].meta.docs[doc_idx];
+                let page = &doc.pages[page_id as usize];
+                let tf = rels.len() as f64;
+                // BM25 TF saturation normalized softly by page token length.
+                let k1 = 1.4;
+                let b = 0.45;
+                let norm = 1.0 - b + b * ((page.est_tokens as f64) / 400.0).clamp(0.25, 4.0);
+                let tf_score = (tf * (k1 + 1.0)) / (tf + k1 * norm);
+
+                let title_hit = if case_insensitive {
+                    page.title
+                        .to_ascii_lowercase()
+                        .contains(&term.to_ascii_lowercase())
+                        || doc
+                            .path
+                            .to_ascii_lowercase()
+                            .contains(&term.to_ascii_lowercase())
+                } else {
+                    page.title.contains(term.as_str()) || doc.path.contains(term.as_str())
+                };
+                let title_bonus = if title_hit { 1.65 } else { 1.0 };
+                let delta = term_base * tf_score * title_bonus;
+
+                let acc = scores.entry(key).or_insert_with(|| Acc {
+                    seg_idx,
+                    doc_idx,
+                    page_id,
+                    score: 0.0,
+                    matched_terms: HashSet::new(),
+                    total_hits: 0,
+                    first_rel_offset: rels[0],
+                    first_match_len: pat.len() as u32,
+                    sample_offsets: Vec::new(),
+                });
+                acc.score += delta;
+                acc.matched_terms.insert(term.clone());
+                acc.total_hits += rels.len() as u32;
+                for &r in rels.iter().take(3) {
+                    if acc.sample_offsets.len() < 6 {
+                        acc.sample_offsets.push(r);
+                    }
+                }
+            }
+        }
+
+        // Also reward title/path-only matches if a term appears in heading metadata directly.
+        let total_query_terms = terms.len().max(1) as f64;
+
+        let mut ranked: Vec<Acc> = scores.into_values().collect();
+        for acc in &mut ranked {
+            // Coverage bonus: hitting ALL distinct query terms inside ONE intact logical page is huge!
+            let coverage = (acc.matched_terms.len() as f64) / total_query_terms;
+            acc.score *= 1.0 + coverage * 1.8;
+
+            // Proximity bonus when multiple distinct terms land close together inside the page.
+            if acc.matched_terms.len() >= 2 && acc.sample_offsets.len() >= 2 {
+                acc.sample_offsets.sort_unstable();
+                let mut min_gap = u32::MAX;
+                for w in acc.sample_offsets.windows(2) {
+                    let g = w[1].saturating_sub(w[0]);
+                    if g > 0 && g < min_gap {
+                        min_gap = g;
+                    }
+                }
+                if min_gap < 200 {
+                    acc.score *= 1.35;
+                } else if min_gap < 600 {
+                    acc.score *= 1.15;
+                }
+            }
+        }
+
+        ranked.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.total_hits.cmp(&a.total_hits))
+        });
+        ranked.truncate(limit);
+
+        ranked
+            .into_iter()
+            .map(|acc| {
+                let seg = &self.segments[acc.seg_idx];
+                let doc = &seg.meta.docs[acc.doc_idx];
+                let page = &doc.pages[acc.page_id as usize];
+                let loc = Self::build_hit_location(
+                    seg,
+                    doc,
+                    acc.first_rel_offset,
+                    acc.first_match_len,
+                    90,
+                );
+                let mut sample_lines = vec![loc.line];
+                for &off in acc.sample_offsets.iter().skip(1).take(3) {
+                    let extra = Self::build_hit_location(seg, doc, off, 1, 0);
+                    if !sample_lines.contains(&extra.line) {
+                        sample_lines.push(extra.line);
+                    }
+                }
+                sample_lines.sort_unstable();
+                let mut matched_terms: Vec<String> = acc.matched_terms.into_iter().collect();
+                matched_terms.sort();
+                let summary = self.sleep_state.page_summaries.get(&page.addr).cloned();
+                PageSearchHit {
+                    page_addr: page.addr.clone(),
+                    doc_path: doc.path.clone(),
+                    title: page.title.clone(),
+                    kind: page.kind.as_str().to_string(),
+                    depth: page.depth,
+                    line_start: page.line_start,
+                    line_end: page.line_end,
+                    est_tokens: page.est_tokens,
+                    score: (acc.score * 100.0).round() / 100.0,
+                    matched_terms,
+                    total_hits: acc.total_hits,
+                    sample_lines,
+                    snippet: loc.snippet,
+                    summary,
+                }
+            })
+            .collect()
+    }
+
+    /// Regex search accelerated by extracting a literal anchor substring for FM-Index pre-filtering.
+    pub fn regex_search(
+        &self,
+        pattern: &str,
+        limit: usize,
+        ctx_bytes: u32,
+    ) -> Result<Vec<HitLocation>> {
+        let re = Regex::new(pattern)?;
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let anchor = extract_regex_literal_anchor(pattern);
+        let mut candidate_docs: Option<HashSet<(u64, u32)>> = None;
+
+        if let Some(ref lit) = anchor {
+            if lit.len() >= 3 && !pattern.starts_with("(?i)") {
+                let mut set = HashSet::new();
+                for seg in &self.segments {
+                    let cnt = seg.fm.count(lit.as_bytes());
+                    if cnt > 0 && cnt <= 20_000 {
+                        for off in seg.fm.locate(lit.as_bytes(), cnt as usize) {
+                            if let Some((di, _)) = seg.resolve_offset(off) {
+                                let d = &seg.meta.docs[di];
+                                if self.is_live(seg.meta.segment_id, d.doc_id) {
+                                    set.insert((seg.meta.segment_id, d.doc_id));
+                                }
+                            }
+                        }
+                    } else if cnt > 20_000 {
+                        // Too common; skip narrowing
+                        set.clear();
+                        candidate_docs = None;
+                        break;
+                    }
+                }
+                if !set.is_empty() || self.count(lit, false) == 0 {
+                    candidate_docs = Some(set);
+                }
+            }
+        }
+
+        let mut results = Vec::new();
+        for seg in &self.segments {
+            for doc in &seg.meta.docs {
+                if !self.is_live(seg.meta.segment_id, doc.doc_id) {
+                    continue;
+                }
+                if let Some(ref cset) = candidate_docs {
+                    if !cset.contains(&(seg.meta.segment_id, doc.doc_id)) {
+                        continue;
+                    }
+                }
+                let raw = seg
+                    .fm
+                    .extract_range(doc.fm_start, doc.fm_start + doc.byte_len);
+                let text = String::from_utf8_lossy(&raw);
+                for m in re.find_iter(&text) {
+                    let rel = m.start() as u32;
+                    let mlen = (m.end() - m.start()) as u32;
+                    results.push(Self::build_hit_location(seg, doc, rel, mlen, ctx_bytes));
+                    if results.len() >= limit {
+                        return Ok(results);
+                    }
+                }
+            }
+        }
+        Ok(results)
+    }
+
+    /// Cryptographically verify whether a verbatim quote exists inside the indexed corpus.
+    pub fn verify_quote(&self, quote: &str, doc_filter: Option<&str>) -> QuoteVerification {
+        let trimmed = quote.trim();
+        if trimmed.is_empty() {
+            return QuoteVerification {
+                verified: false,
+                exact_match_count: 0,
+                locations: Vec::new(),
+            };
+        }
+        let (total, mut locs) = self.locate(trimmed, false, 16, 40);
+        if let Some(df) = doc_filter {
+            let norm = normalize_rel_path(Path::new(df));
+            locs.retain(|l| l.doc_path == norm || l.doc_path.ends_with(&norm));
+        }
+        let count = if doc_filter.is_some() {
+            locs.len() as u32
+        } else {
+            total
+        };
+        QuoteVerification {
+            verified: !locs.is_empty(),
+            exact_match_count: count,
+            locations: locs,
+        }
+    }
+
+    /// Infini-gram style continuation frequencies after `pattern`.
+    pub fn next_continuations(
+        &self,
+        pattern: &str,
+        span_bytes: usize,
+        top_k: usize,
+    ) -> (u32, Vec<(String, u32)>) {
+        let mut total = 0u32;
+        let mut merged: HashMap<String, u32> = HashMap::new();
+        for seg in &self.segments {
+            let (cnt, items) =
+                seg.fm
+                    .next_continuations(pattern.as_bytes(), span_bytes, top_k * 2, 256);
+            total = total.saturating_add(cnt);
+            for (k, v) in items {
+                *merged.entry(k).or_insert(0) += v;
+            }
+        }
+        let mut ranked: Vec<(String, u32)> = merged.into_iter().collect();
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        ranked.truncate(top_k);
+        (total, ranked)
+    }
+
+    /// Outgoing references and incoming backlinks for a given document.
+    pub fn links(&self, doc_path: &str) -> Result<LinkSummary> {
+        let norm = normalize_rel_path(Path::new(doc_path));
+        let (_, target_doc) = self
+            .find_live_doc(&norm)
+            .ok_or_else(|| PageVmError::NotFound(format!("document not found: {norm}")))?;
+        let outgoing = target_doc.refs.clone();
+
+        let stem = Path::new(&norm)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&norm)
+            .to_ascii_lowercase();
+        let fname = Path::new(&norm)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&norm)
+            .to_ascii_lowercase();
+
+        let mut incoming = Vec::new();
+        for d in self.live_docs() {
+            if d.path == norm {
+                continue;
+            }
+            for r in &d.refs {
+                let t = r
+                    .target
+                    .split('#')
+                    .next()
+                    .unwrap_or(&r.target)
+                    .to_ascii_lowercase();
+                if t == norm.to_ascii_lowercase()
+                    || t.ends_with(&format!("/{fname}"))
+                    || t == fname
+                    || t == stem
+                    || t.ends_with(&format!("::{stem}"))
+                {
+                    incoming.push(r.clone());
+                }
+            }
+        }
+        Ok(LinkSummary {
+            doc_path: norm,
+            outgoing,
+            incoming,
+        })
+    }
+
+    /// Resolved exact repeated blocks discovered directly via BWT/LCP (zero embeddings).
+    pub fn duplicates(&self, limit: usize) -> Vec<ResolvedDuplicate> {
+        let mut out = Vec::new();
+        for seg in &self.segments {
+            for rb in &seg.meta.repeated_blocks {
+                let mut occs = Vec::new();
+                for &off in &rb.offsets {
+                    if let Some((di, rel)) = seg.resolve_offset(off) {
+                        let d = &seg.meta.docs[di];
+                        if !self.is_live(seg.meta.segment_id, d.doc_id) {
+                            continue;
+                        }
+                        let loc = Self::build_hit_location(seg, d, rel, 1, 0);
+                        occs.push((d.path.clone(), loc.page_addr, loc.line));
+                    }
+                }
+                if occs.len() >= 2 {
+                    out.push(ResolvedDuplicate {
+                        length: rb.length,
+                        count: occs.len() as u32,
+                        preview: rb.preview.clone(),
+                        occurrences: occs,
+                    });
+                }
+            }
+        }
+        out.sort_by(|a, b| {
+            let sa = (a.length as u64) * (a.count.saturating_sub(1) as u64);
+            let sb = (b.length as u64) * (b.count.saturating_sub(1) as u64);
+            sb.cmp(&sa)
+        });
+        out.truncate(limit);
+        out
+    }
+
+    pub fn stats(&self) -> StoreStats {
+        let live = self.live_docs();
+        let live_raw_bytes: u64 = live.iter().map(|d| d.byte_len as u64).sum();
+        let total_pages: usize = live.iter().map(|d| d.pages.len()).sum();
+        let total_lines: u64 = live.iter().map(|d| d.line_count as u64).sum();
+        let total_est_tokens: u64 = live.iter().map(|d| d.est_tokens as u64).sum();
+
+        let mut total_pvm_bytes = 0u64;
+        let mut fm_index_bytes = 0u64;
+        let mut wavelet_bytes = 0u64;
+        let mut sampled_sa_bytes = 0u64;
+        let mut sampled_isa_bytes = 0u64;
+        let mut page_table_compressed_bytes = 0u64;
+        let mut repeated_blocks = 0usize;
+
+        for seg in &self.segments {
+            total_pvm_bytes += seg.file_bytes;
+            fm_index_bytes += seg.fm_serialized_bytes;
+            page_table_compressed_bytes += seg.meta_compressed_bytes;
+            let bd = seg.fm.size_breakdown();
+            wavelet_bytes += bd.wavelet_bytes as u64;
+            sampled_sa_bytes += bd.sampled_sa_bytes as u64;
+            sampled_isa_bytes += bd.sampled_isa_bytes as u64;
+            repeated_blocks += seg.meta.repeated_blocks.len();
+        }
+
+        let compression_ratio = if live_raw_bytes > 0 {
+            (total_pvm_bytes as f64) / (live_raw_bytes as f64)
+        } else {
+            0.0
+        };
+        let fm_only_ratio = if live_raw_bytes > 0 {
+            (fm_index_bytes as f64) / (live_raw_bytes as f64)
+        } else {
+            0.0
+        };
+
+        StoreStats {
+            store_path: self.root_dir.display().to_string(),
+            segment_count: self.segments.len(),
+            live_docs: live.len(),
+            tombstoned_docs: self.tombstone_set.len(),
+            total_pages,
+            total_lines,
+            total_est_tokens,
+            live_raw_bytes,
+            total_pvm_bytes,
+            fm_index_bytes,
+            wavelet_bytes,
+            sampled_sa_bytes,
+            sampled_isa_bytes,
+            page_table_compressed_bytes,
+            compression_ratio,
+            fm_only_ratio,
+            sa_rate: self.manifest.sa_rate,
+            isa_rate: self.manifest.isa_rate,
+            repeated_blocks,
+            cached_summaries: self.sleep_state.page_summaries.len(),
+        }
+    }
+}
+
+fn trim_to_valid_utf8_snippet(bytes: &[u8]) -> String {
+    // Advance past leading UTF-8 continuation bytes (10xxxxxx).
+    let mut start = 0usize;
+    while start < bytes.len() && (bytes[start] & 0b1100_0000) == 0b1000_0000 {
+        start += 1;
+    }
+    let s = String::from_utf8_lossy(&bytes[start..]);
+    // Trim partial trailing replacement char if cut mid-codepoint.
+    let cleaned = s.trim_end_matches('\u{FFFD}').replace('\r', "");
+    cleaned
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ↵ ")
+}
+
+fn is_cjk(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x4E00..=0x9FFF
+            | 0x3400..=0x4DBF
+            | 0x3040..=0x30FF
+            | 0xAC00..=0xD7AF
+    )
+}
+
+fn is_stopword(w: &str) -> bool {
+    matches!(
+        w,
+        "the"
+            | "and"
+            | "for"
+            | "that"
+            | "this"
+            | "with"
+            | "from"
+            | "are"
+            | "was"
+            | "were"
+            | "have"
+            | "has"
+            | "had"
+            | "not"
+            | "but"
+            | "what"
+            | "how"
+            | "why"
+            | "when"
+            | "where"
+            | "who"
+            | "which"
+            | "does"
+            | "did"
+            | "can"
+            | "could"
+            | "should"
+            | "would"
+            | "will"
+            | "about"
+            | "into"
+            | "over"
+            | "your"
+            | "our"
+            | "their"
+            | "they"
+            | "them"
+            | "then"
+            | "than"
+            | "also"
+            | "been"
+            | "being"
+            | "its"
+            | "you"
+            | "all"
+            | "any"
+            | "some"
+    )
+}
+
+/// Extract `(term, is_exact_phrase, weight)` tuples supporting English, code identifiers,
+/// quoted exact phrases, and CJK full spans + overlapping bigrams (no tokenizer model required!).
+pub fn extract_query_terms(query: &str) -> Vec<(String, bool, f64)> {
+    let mut out: Vec<(String, bool, f64)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    let mut remainder = String::new();
+    let mut chars = query.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '"' {
+            let mut phrase = String::new();
+            for pc in chars.by_ref() {
+                if pc == '"' {
+                    break;
+                }
+                phrase.push(pc);
+            }
+            let p = phrase.trim().to_string();
+            if p.len() >= 2 && seen.insert(p.to_ascii_lowercase()) {
+                out.push((p, true, 1.5));
+            }
+        } else {
+            remainder.push(ch);
+        }
+    }
+
+    // Split ASCII identifiers/words and contiguous CJK runs.
+    let mut ascii_buf = String::new();
+    let mut cjk_buf = String::new();
+
+    let flush_ascii =
+        |buf: &mut String, out: &mut Vec<(String, bool, f64)>, seen: &mut HashSet<String>| {
+            let tok = buf
+                .trim_matches(|c: char| c == '.' || c == '-' || c == ':')
+                .to_string();
+            buf.clear();
+            if tok.len() < 2 {
+                return;
+            }
+            let lower = tok.to_ascii_lowercase();
+            if is_stopword(&lower) {
+                return;
+            }
+            let has_code_punct = tok.contains('_') || tok.contains("::") || tok.contains('-');
+            let weight = if has_code_punct { 1.4 } else { 1.0 };
+            if seen.insert(lower) {
+                out.push((tok.clone(), has_code_punct, weight));
+            }
+            // Also emit sub-tokens for snake_case / path::segments with lower weight.
+            if has_code_punct {
+                for part in tok.split(['_', ':', '-', '.']) {
+                    if part.len() >= 3 {
+                        let pl = part.to_ascii_lowercase();
+                        if !is_stopword(&pl) && seen.insert(pl) {
+                            out.push((part.to_string(), false, 0.55));
+                        }
+                    }
+                }
+            }
+        };
+
+    let flush_cjk =
+        |buf: &mut String, out: &mut Vec<(String, bool, f64)>, seen: &mut HashSet<String>| {
+            let run: Vec<char> = buf.chars().collect();
+            buf.clear();
+            if run.is_empty() {
+                return;
+            }
+            if run.len() == 1 {
+                let s: String = run.iter().collect();
+                if seen.insert(s.clone()) {
+                    out.push((s, false, 0.7));
+                }
+                return;
+            }
+            if run.len() <= 8 {
+                let full: String = run.iter().collect();
+                if seen.insert(full.clone()) {
+                    out.push((full, run.len() >= 3, 1.4));
+                }
+            }
+            for w in run.windows(2) {
+                let bg: String = w.iter().collect();
+                if matches!(
+                    bg.as_str(),
+                    "什么"
+                        | "怎么"
+                        | "如何"
+                        | "为什么"
+                        | "可以"
+                        | "是否"
+                        | "一下"
+                        | "哪些"
+                        | "以及"
+                        | "关于"
+                ) {
+                    continue;
+                }
+                if seen.insert(bg.clone()) {
+                    out.push((bg, false, 0.85));
+                }
+            }
+        };
+
+    for ch in remainder.chars() {
+        if is_cjk(ch) {
+            if !ascii_buf.is_empty() {
+                flush_ascii(&mut ascii_buf, &mut out, &mut seen);
+            }
+            cjk_buf.push(ch);
+        } else if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | ':') {
+            if !cjk_buf.is_empty() {
+                flush_cjk(&mut cjk_buf, &mut out, &mut seen);
+            }
+            ascii_buf.push(ch);
+        } else {
+            if !ascii_buf.is_empty() {
+                flush_ascii(&mut ascii_buf, &mut out, &mut seen);
+            }
+            if !cjk_buf.is_empty() {
+                flush_cjk(&mut cjk_buf, &mut out, &mut seen);
+            }
+        }
+    }
+    flush_ascii(&mut ascii_buf, &mut out, &mut seen);
+    flush_cjk(&mut cjk_buf, &mut out, &mut seen);
+
+    // Fallback: if all tokens were filtered as stopwords, keep original trimmed query.
+    if out.is_empty() {
+        let q = query.trim();
+        if !q.is_empty() {
+            out.push((q.to_string(), false, 1.0));
+        }
+    }
+    out.truncate(24);
+    out
+}
+
+/// Extract longest safe top-level literal substring from a regex for FM-Index pre-filtering.
+fn extract_regex_literal_anchor(pattern: &str) -> Option<String> {
+    if pattern.contains('|') {
+        return None;
+    }
+    let mut best = String::new();
+    let mut cur = String::new();
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut i = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut paren_depth = 0usize;
+
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\\' {
+            if i + 1 < chars.len() {
+                let nxt = chars[i + 1];
+                if matches!(nxt, '.' | '_' | '-' | '/' | ':' | '(' | ')' | '[' | ']') {
+                    if bracket_depth == 0 && paren_depth == 0 {
+                        cur.push(nxt);
+                    }
+                } else {
+                    if cur.len() > best.len() {
+                        best = cur.clone();
+                    }
+                    cur.clear();
+                }
+                i += 2;
+                continue;
+            }
+            break;
+        }
+        if c == '[' {
+            bracket_depth += 1;
+            if cur.len() > best.len() {
+                best = cur.clone();
+            }
+            cur.clear();
+            i += 1;
+            continue;
+        }
+        if c == ']' {
+            bracket_depth = bracket_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        if bracket_depth > 0 {
+            i += 1;
+            continue;
+        }
+        if c == '(' {
+            paren_depth += 1;
+            if cur.len() > best.len() {
+                best = cur.clone();
+            }
+            cur.clear();
+            i += 1;
+            continue;
+        }
+        if c == ')' {
+            paren_depth = paren_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        if paren_depth > 0 {
+            i += 1;
+            continue;
+        }
+        if matches!(c, '.' | '*' | '+' | '?' | '^' | '$' | '{' | '}') {
+            if matches!(c, '*' | '?' | '{') {
+                // Preceding char is optional!
+                cur.pop();
+            }
+            if cur.len() > best.len() {
+                best = cur.clone();
+            }
+            cur.clear();
+            i += 1;
+            continue;
+        }
+        cur.push(c);
+        i += 1;
+    }
+    if cur.len() > best.len() {
+        best = cur;
+    }
+    if best.len() >= 3 {
+        Some(best)
+    } else {
+        None
+    }
+}
