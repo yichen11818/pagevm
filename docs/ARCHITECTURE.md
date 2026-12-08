@@ -10,9 +10,10 @@ PageVM replaces that entire stack with a single **lossless compressed self-index
 
 1. **Alphabet encoding**: Every raw byte `b ∈ [0, 255]` maps to `b + 1` (`1..=256`). Symbol `0` is the unique trailing global sentinel `$`. Symbol `257` (`DOC_SEP`) separates documents so `count()` and `locate()` **never produce false matches across document boundaries**, while supporting arbitrary UTF-8, CJK, emoji, and binary bytes without escaping.
 2. **Linear-time SA-IS (`src/index/sais.rs`)**: Implements Nong–Zhang–Chan (2009) Suffix Array Induced Sorting in pure safe Rust (`O(n)` worst-case time) plus Kasai's `O(n)` LCP array algorithm (used during build/compaction to discover exact repeated passages without embeddings).
-3. **Burrows-Wheeler Transform + Huffman-Shaped Wavelet Tree (`src/index/wavelet.rs`)**:
+3. **Burrows-Wheeler Transform + Parallel Huffman-Shaped Wavelet Tree (`src/index/wavelet.rs`)**:
    - Frequent bytes sit near the root (zero-order entropy coding `H_0`).
    - BWT clusters characters sharing similar right-hand contexts, creating long runs of identical bits inside every wavelet node's bitvector.
+   - Built via **top-down recursive 2-way partitioning**: writes 64-bit bitvector words sequentially (L1-cache-friendly), skips allocating child buffers for leaf branches, and spawns fork-join `std::thread::scope` workers on upper subtrees (`depth < 3`, both halves `>= 65,536` symbols) with zero external dependencies.
 4. **Uniform-Word-Elided `CompactBitVec` (`src/index/bitvec.rs`)**:
    - Groups bits into **2048-bit cache-line-friendly superblocks** (`32 × u64` words) with a `16`-byte `#[repr(C)]` header (`rank_base: u32`, `payload_base: u32`, `tags: u64` storing 32 × 2-bit tags — 4 superblocks fit exactly per 64-byte cache line, only **6.25%** metadata overhead).
    - Tag `00` = all-zero `u64` (**0 payload bytes**); tag `01` = all-one `u64` (**0 payload bytes**); tag `10` = mixed `u64` stored in `payload`. Completely uniform bitvectors store zero superblocks and zero payload words.
@@ -21,20 +22,23 @@ PageVM replaces that entire stack with a single **lossless compressed self-index
 5. **Bit-Packed Sampled SA & ISA (`src/index/packed.rs`)**:
    - Sampled `SA[i]` for `i % sa_rate == 0` (default `32`) maps any suffix-array row back to its corpus offset via LF-mapping without an extra `is_sampled` bitmap.
    - Sampled `ISA[p]` for `p % isa_rate == 0` (default `64`) allows **100% lossless byte-exact reconstruction** of any range `[start, end)` directly backward through the BWT — no duplicate raw text is ever stored on disk.
-6. **Branch-and-Bound Case-Insensitive Search & Wavelet Range Frequencies**:
+6. **Branch-and-Bound Case-Insensitive Search, Strided Sampling & Wavelet Range Frequencies**:
    - ASCII letters branch over lower/upper case variants in backward search (pruning empty intervals immediately, with suffix-anchor fallback for pathological caps).
+   - `locate_strided` and `locate_case_insensitive_strided` evenly sample large suffix-array intervals `[lo, hi)` (used by `search_pages()` with adaptive sub-token expansion and balanced per-segment quotas) for representative corpus coverage at tightly bounded latency.
    - `range_frequencies(lo, hi)` answers exact preceding-byte distributions in `O(k log σ)`.
+   - `lf_step()` uses unchecked `c_table` indexing guaranteed sound by load-time leaf validation (`sym < ALPHABET_SIZE`).
 
-## 2. Binary `.pvm` Segment Format (`src/mmu/page_table.rs`)
+## 2. Binary `.pvm` Segment Format (`PVM1` v3, `src/mmu/page_table.rs`)
 
 ```text
-+--------+---------+-------+------------+-----------+----------+--------+--------------------+------------------+--------+
-| "PVM1" | version | flags | segment_id | raw_bytes | meta_len | fm_len | gzip(SegmentMeta)  | FmIndex binary   | CRC32  |
-|  4 B   |   4 B   |  4 B  |    8 B     |    8 B    |   8 B    |  8 B   |    meta_len B      |    fm_len B      |  4 B   |
-+--------+---------+-------+------------+-----------+----------+--------+--------------------+------------------+--------+
++--------+---------+-------+------------+-----------+----------+--------+-------------------------------+------------------+--------+
+| "PVM1" | version | flags | segment_id | raw_bytes | meta_len | fm_len | gzip4(varint-bin SegmentMeta) | FmIndex binary   | CRC32  |
+|  4 B   |  4 B(3) |  4 B  |    8 B     |    8 B    |   8 B    |  8 B   |          meta_len B           |    fm_len B      |  4 B   |
++--------+---------+-------+------------+-----------+----------+--------+-------------------------------+------------------+--------+
 ```
 
-Every `VmStore::open()` verifies the trailing CRC32 checksum across the entire payload before exposing data.
+- **Compact Binary Varint Page Table (v3)**: Replaces JSON with unsigned LEB128 varints and zigzag delta encoding (`line_anchors`, `repeated_blocks.offsets`), 1-byte `PageKind` and common language enum codes, raw 32-byte SHA-256 digests, and a 1-byte `DocMetadata` presence bitmask. Redundant fields (`page.addr`, `page.children`, `CrossRef.source_doc`) are omitted on disk and deterministically reconstructed during load — cutting Page Table size by **34–37%** and cold-load time by **2.4×–2.8×** vs JSON.
+- **Streaming CRC32**: `write_pvm()` hashes header, compressed metadata, and FM-Index payload directly via a tee writer without allocating a second concatenated buffer. Every `VmStore::open()` verifies the trailing CRC32 checksum before exposing data (reading multi-segment stores in parallel).
 
 ## 3. Zero-Chunk Structural Page Table (`src/mmu/parser.rs`)
 
@@ -49,11 +53,16 @@ Rather than slicing every 512 tokens with arbitrary overlap, PageVM parses each 
 
 Every page receives a stable virtual address `{doc_path}#p{local_id}` covering exact `[byte_start, byte_end)` and 1-indexed `[line_start, line_end)`.
 
-## 4. LSM Delta Store (`src/mmu/store.rs`)
+## 4. Parallel Multi-Core LSM Delta Store (`src/mmu/store.rs`)
 
-- Re-indexing hashes files with SHA-256 and appends a **new delta `.pvm` segment** containing only added/modified files.
-- Old versions or removed files (`--prune` / `pagevm remove`) are recorded as `(segment_id, doc_id)` tombstones in `manifest.json`.
-- `compact()` (run by `pagevm sleep`) reconstructs every live document **directly from the existing compressed `.pvm` segments** (original source files do not even need to remain on disk), builds a single fresh `.pvm` segment, runs global LCP duplicate discovery, and atomically swaps the manifest.
+- **Parallel Ingestion Pipeline (pure `std::thread::scope`, zero new crates)**:
+  - Canonicalizes source & store paths once during `WalkBuilder` traversal and inspects `DirEntry::file_type()` to avoid redundant per-file OS syscalls.
+  - Reads files, screens binary payloads, and computes SHA-256 hashes in parallel across up to 8 worker threads while preserving deterministic sorted path order.
+  - Overlaps multi-threaded `parse_document()` concurrently with `FmIndex::build_from_docs_timed()`, and overlaps Kasai LCP repeated-block scanning concurrently with `BWT + sampled SA/ISA + Wavelet Tree` (optional `--no-dupes` skips LCP at ingest time).
+  - **Sharded Parallel `SA-IS` (`--max-segment-mb`)**: When total pending raw bytes exceed the configured cap, documents are partitioned into contiguous deterministic shards whose `SA-IS` suffix arrays and `.pvm` files are built and written in parallel (up to **38.8 MiB/s** on 28 MiB `new-api`), updating `manifest.json` atomically once all shards succeed.
+- Re-indexing appends new delta `.pvm` segment(s) containing only added/modified files; old versions or removed files (`--prune` / `pagevm remove`) are recorded as `(segment_id, doc_id)` tombstones in `manifest.json`.
+- `VmStore::open()` loads and CRC32-verifies multi-segment stores in parallel.
+- `compact()` (run by `pagevm sleep`) reconstructs every live document **in parallel directly from the existing compressed `.pvm` segments** (original source files do not even need to remain on disk), builds a single fresh `.pvm` segment, runs global LCP duplicate discovery, and atomically swaps the manifest.
 
 ## 5. Working-Memory Pager & MemR³ State Machine (`src/engine/pager.rs`)
 
