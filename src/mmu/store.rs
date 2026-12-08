@@ -2184,6 +2184,50 @@ impl VmStore {
         let (total, mut locs) = self.locate(trimmed, false, 16, 40);
         if let Some(df) = doc_filter {
             let norm = normalize_rel_path(Path::new(df));
+            if total > 16 {
+                // Global locate was capped at 16 suffix-array rows; scan matching live doc(s)
+                // directly so high-frequency quotes (e.g. shared imports/headers) never suffer
+                // false-negative `UNVERIFIED` results.
+                let needle = trimmed.as_bytes();
+                let mut exact_count = 0u32;
+                let mut filtered = Vec::new();
+                for path in self.manifest.docs.keys() {
+                    if path != &norm && !path.ends_with(&norm) {
+                        continue;
+                    }
+                    if let Some((seg, doc)) = self.find_live_doc(path) {
+                        let bytes = seg
+                            .fm
+                            .extract_range(doc.fm_start, doc.fm_start + doc.byte_len);
+                        let mut pos = 0usize;
+                        while pos + needle.len() <= bytes.len() {
+                            if let Some(rel) =
+                                bytes[pos..].windows(needle.len()).position(|w| w == needle)
+                            {
+                                let hit_off = pos + rel;
+                                exact_count = exact_count.saturating_add(1);
+                                if filtered.len() < 16 {
+                                    filtered.push(Self::build_hit_location(
+                                        seg,
+                                        doc,
+                                        hit_off as u32,
+                                        needle.len() as u32,
+                                        40,
+                                    ));
+                                }
+                                pos = hit_off + 1;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+                return QuoteVerification {
+                    verified: exact_count > 0,
+                    exact_match_count: exact_count,
+                    locations: filtered,
+                };
+            }
             locs.retain(|l| l.doc_path == norm || l.doc_path.ends_with(&norm));
         }
         let count = if doc_filter.is_some() {

@@ -991,14 +991,56 @@ fn parse_html(
     }
 }
 
+/// Detect opening/closing CommonMark fenced code block marker (`>= 3` backticks or tildes).
+fn update_md_fence(line: &str, open_fence: &mut Option<(u8, usize)>) -> bool {
+    let trimmed = line.trim_start_matches([' ', '\t']);
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 3 || (bytes[0] != b'`' && bytes[0] != b'~') {
+        return false;
+    }
+    let ch = bytes[0];
+    let run = bytes.iter().take_while(|&&b| b == ch).count();
+    if run < 3 {
+        return false;
+    }
+    match *open_fence {
+        None => {
+            // Backtick info strings cannot contain backticks per CommonMark.
+            if ch == b'`' && bytes[run..].contains(&b'`') {
+                return false;
+            }
+            *open_fence = Some((ch, run));
+            false
+        }
+        Some((open_ch, open_len)) => {
+            if ch == open_ch
+                && run >= open_len
+                && bytes[run..].iter().all(|b| b.is_ascii_whitespace())
+            {
+                *open_fence = None;
+                true // just closed a fence
+            } else {
+                false
+            }
+        }
+    }
+}
+
 /// If a leaf page exceeds `MAX_LEAF_SECTION_BYTES`, add child `ParagraphGroup` pages
-/// split cleanly at blank-line boundaries (never mid-line or mid-sentence).
+/// split cleanly at blank-line boundaries outside Markdown fenced code blocks
+/// (never mid-line, mid-sentence, or mid-code-fence).
 fn subdivide_large_leaves(
     doc_path: &str,
     text: &str,
     lines: &[LineSpan],
     pages: &mut Vec<PageEntry>,
 ) {
+    let lower = doc_path.to_ascii_lowercase();
+    let is_markdown =
+        lower.ends_with(".md") || lower.ends_with(".mdx") || lower.ends_with(".markdown");
+    // Hard safety cap so a pathological unclosed 100 KiB fence still produces bounded pages.
+    let hard_fence_cap = MAX_LEAF_SECTION_BYTES * 4;
+
     let initial_len = pages.len();
     for pid in 0..initial_len {
         let (is_leaf, b_start, b_end, depth, title) = {
@@ -1022,17 +1064,30 @@ fn subdivide_large_leaves(
 
         let mut grp_start_idx = first_line_idx;
         let mut grp_num = 1usize;
+        let mut open_fence: Option<(u8, usize)> = None;
 
         for idx in first_line_idx..last_line_idx {
+            let line_str = &text[lines[idx].start..lines[idx].end];
+            let just_closed_fence = if is_markdown {
+                update_md_fence(line_str, &mut open_fence)
+            } else {
+                false
+            };
+            let in_fence = open_fence.is_some();
             let cur_len = lines[idx]
                 .end_with_nl
                 .saturating_sub(lines[grp_start_idx].start);
-            let is_blank = text[lines[idx].start..lines[idx].end].trim().is_empty();
+            let is_blank = line_str.trim().is_empty();
             let is_last = idx + 1 == last_line_idx;
-            if (cur_len >= TARGET_PARA_GROUP_BYTES && is_blank)
-                || cur_len >= MAX_LEAF_SECTION_BYTES
-                || is_last
-            {
+            let should_split = if is_last {
+                true
+            } else if in_fence {
+                cur_len >= hard_fence_cap
+            } else {
+                (cur_len >= TARGET_PARA_GROUP_BYTES && (is_blank || just_closed_fence))
+                    || cur_len >= MAX_LEAF_SECTION_BYTES
+            };
+            if should_split {
                 let gs = lines[grp_start_idx].start;
                 let ge = lines[idx].end_with_nl.min(b_end);
                 if ge > gs {
