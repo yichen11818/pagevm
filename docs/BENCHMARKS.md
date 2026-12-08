@@ -90,6 +90,24 @@ Measured on the same Ryzen 7 7800X3D host (`rustc 1.89.0`, `SA/64 ISA/128`, `80`
 - **Why full `open_mmap` stays `~19.4 ms` on `new-api`**: ~96% of full-store open time is gzip-decoding the 966 KiB binary Page Table into 23,824 heap `PageEntry` structs; FM-Index mapping itself finishes in **`0.62–0.67 ms`** (`count_fast` skips `SegmentMeta` when tombstones are empty).
 - **Honest SIMD query latency finding (`avx2+popcnt` vs `v0.3.0` scalar SWAR)**: `hello-algo` `count()` p50 moved `3.2 → 3.0–3.1 µs` (`search_pages()` `452.0 → 437.7 µs`), `new-api` stayed within run-to-run noise (`count()` `5.5 → 5.6–6.2 µs`, `loc(10)` `902.6 → 833.6–955.6 µs`). Because BWT uniform-word elision leaves only ~3–6 mixed `u64` payload words per superblock hop on real corpora, single-threaded FM-Index traversal is bounded by **dependent random L3 cache-line latency** rather than popcount ALU throughput. Dense slices (`>= 12` words on `x86_64`, `>= 4` words on `aarch64`) still use out-of-line AVX2 `vpshufb` / NEON `vcntq_u8`.
 
+### 6. `v0.6.0` Demand-Paged `PMV2` Lazy Page Table (`PVM1` v5, `64` docs/block)
+
+Same host (`Ryzen 7 7800X3D`, `rustc 1.89.0`, `SA/64 ISA/128`, `80` queries, `pagevm --json --mmap bench`, stripped binary `7,865,344 B` / `7.50 MiB`):
+
+| Corpus (1 seg) | `v0.4` `.pvm` (v4) | `v0.6` `.pvm` (v5) | Chunked-Dir Overhead | Heap Load | `v0.4` Full `mmap` | **`v0.6` Full `mmap`** | `v0.6` `mmap` + `--verify` | FM-Only `mmap` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `hello-algo` (`8.44 MiB`, 9,140 pages) | `3,420,468 B` (`38.64%`) | `3,467,052 B` (`39.17%`) | `+45.5 KiB` (+0.53% raw) | `11.05 ms` | `8.07–8.61 ms` | **`1.84 ms` (4.5× vs v4 / 6.0× vs heap)** | **`2.67 ms`** *(was 8.7–9.2 ms)* | `0.45 ms` |
+| `new-api` (`28.05 MiB`, 23,824 pages) | `12,294,812 B` (`41.79%`) | `12,347,476 B` (`41.97%`) | **`+51.4 KiB` (+0.18% raw)** | `27.61 ms` | `19.42–19.96 ms` | **`2.76 ms` (7.1× vs v4 / 10.0× vs heap)** | **`5.47 ms`** *(was 21.5–21.8 ms)* | `0.77 ms` |
+
+*Single-shot CLI wall-clock p50 on 28.05 MiB `new-api` (7 runs, including ~32 ms Windows process startup):*
+- `stat`: `69.9 →` **`35.6 ms` (`-49.1%`)** (zero Page Table blocks inflated)
+- `count "channel"`: `68.8 →` **`37.0 ms` (`-46.2%`)**
+- `search "RelayFormat" --exact -n 5`: `70.3 →` **`42.6 ms` (`-39.4%`)**
+- `read README.md#p0` (`4,426` tokens): `71.6 →` **`49.3 ms` (`-31.1%`)** (single 64-doc block inflated)
+- `search "channel rate limit" -n 5`: `72.6 →` **`65.7 ms` (`-9.5%`)** *(broad common terms sample across most blocks)*
+
+*Note: `~2.0 ms` of the `2.76 ms` full `VmStore::open_mmap()` on `new-api` is parsing `manifest.json`; `Segment::open_mmap()` itself maps both the `FmIndex` and `PMV2` directory in `~0.77 ms` with 0 blocks decompressed.*
+
 ## Tuning Guide
 
 - **Balanced single-segment default (`--sa-rate 32 --isa-rate 64`)**: ~45–46% of raw size on multi-MB corpora, fastest `count()` (`~3 µs`) and `raw_locate()` (`~26 µs` on 8.4 MiB).

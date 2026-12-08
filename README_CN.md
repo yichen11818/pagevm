@@ -10,7 +10,7 @@
 [![CI](https://github.com/yichen11818/pagevm/actions/workflows/ci.yml/badge.svg)](https://github.com/yichen11818/pagevm/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/yichen11818/pagevm?color=34d399)](https://github.com/yichen11818/pagevm/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-34d399.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/Rust-单二进制%20(~7.4%20MiB)-38bdf8.svg)](Cargo.toml)
+[![Rust](https://img.shields.io/badge/Rust-单二进制%20(~7.5%20MiB)-38bdf8.svg)](Cargo.toml)
 [![MCP](https://img.shields.io/badge/MCP-17%20个原生工具-fbbf24.svg)](#一键接入-mcp-server)
 
 [English](README.md) | **简体中文**
@@ -47,7 +47,7 @@ irm https://raw.githubusercontent.com/yichen11818/pagevm/main/scripts/install.ps
 
 **PageVM 借鉴操作系统虚拟内存，把 4 篇前沿论文融合成一个纯 Rust 单二进制引擎：**
 
-- **压缩 FM-Index 自索引（磁盘交换区）**：纯 Rust 线性时间 `SA-IS` 后缀数组 + BWT + 顶向下并行 Huffman 形状小波树（2048-bit 双向运行时 SIMD `AVX2`/`POPCNT`/`NEON` & SWAR `CompactBitVec`）+ 位压缩采样 `SA/ISA` + 紧凑二进制 Varint 页表（`PVM1` v4，8 字节对齐支持零拷贝 `--mmap`，向下兼容 v3）。**磁盘上不存第二份原文**，`.pvm` 总体积低至**原文的 38.6–45.7%**（FM-Index 核心低至 **34.4%**），却支持 **100% SHA-256 无损字节还原**（`pagevm export`）与 **`O(|pattern|)` 微秒级精确子串统计**。
+- **压缩 FM-Index 自索引（磁盘交换区）**：纯 Rust 线性时间 `SA-IS` 后缀数组 + BWT + 顶向下并行 Huffman 形状小波树（2048-bit 双向运行时 SIMD `AVX2`/`POPCNT`/`NEON` & SWAR `CompactBitVec`）+ 位压缩采样 `SA/ISA` + 64 文档分块按需懒加载页表（`PVM1` v5，8 字节对齐支持零拷贝 `--mmap`，28 MiB 仓库完整打开仅 **`2.76 ms`**，向下兼容 v3/v4）。**磁盘上不存第二份原文**，`.pvm` 总体积低至**原文的 38.6–45.7%**（`v5` `39.2–42.0%`，FM-Index 核心低至 **34.4%**），却支持 **100% SHA-256 无损字节还原**（`pagevm export`）与 **`O(|pattern|)` 微秒级精确子串统计**。
 - **原生结构页表（MMU）**：毫秒级解析 Markdown 标题树（兼容 YAML Frontmatter、防代码块伪标题）、源码符号（Rust / Python / TS / JS 含箭头函数 / Go / Java / C / C++ / C#）、JSON、SQL DDL、TOML / YAML / HTML 及跨文档双向引用 — **入库零 LLM API 调用**。
 - **工作内存分页器与上下文 GC（RAM）**：按严格的 Token 预算挂载完整结构页（`doc.md#p4`），支持 `pin` 与自动 LRU 换出；内置 **MemR³ 证据缺口状态机**（`retrieve → page_in → record_evidence → evict → answer`），消化完毕的页面立刻被掩码为单行 stub 释放显存/上下文，同时保留已验证的证据 ID。
 - **FM-Index 逐字引用校验**：每条证据引文自动通过 FM-Index 反向搜索验证，**杜绝幻觉引用**。
@@ -213,7 +213,7 @@ Python 零依赖 SDK 用法见 [`python/README.md`](python/README.md) 与 [`exam
 
 - **极小语料（`< ~50 KiB`）**：Huffman 小波树与 `C[]` 前缀表存在固定头部开销（约 10 KiB），文件很少时 `.pvm` 会大于原文；到达数百 KiB / MiB 以上后压缩比稳定在 **~39–46%**。
 - **纯同义改写（无共享字面词）**：单次字面检索不会自动把“汽车”匹配到“轿车”。建议配合 `pagevm ask` 或 MCP Agent 浏览 `vm_tree` 目录并换词多轮追问（和工程师翻文档的方式一致）。
-- **PDF / DOCX 等二进制文档**：请先用 `pdftotext` / `marker` / `docling` 等工具转为保留标题层级的 Markdown 再索引。
+- **DOCX / PDF 文档**：`pagevm index --extract-docs` 已内置纯 Rust `.docx` 标题/列表/表格提取（零新依赖，存为 `<file>.docx.md`），若系统装有 `pdftotext` 亦自动提取 `.pdf` 文本；扫描版/复杂排版 PDF 仍建议先用 `marker` / `docling` 转为 Markdown。
 
 ## 社区与致谢
 

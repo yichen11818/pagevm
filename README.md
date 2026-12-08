@@ -10,7 +10,7 @@
 [![CI](https://github.com/yichen11818/pagevm/actions/workflows/ci.yml/badge.svg)](https://github.com/yichen11818/pagevm/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/yichen11818/pagevm?color=34d399)](https://github.com/yichen11818/pagevm/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-34d399.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/Rust-Single%20Binary%20(~7.4%20MiB)-38bdf8.svg)](Cargo.toml)
+[![Rust](https://img.shields.io/badge/Rust-Single%20Binary%20(~7.5%20MiB)-38bdf8.svg)](Cargo.toml)
 [![MCP](https://img.shields.io/badge/MCP-17%20Native%20Tools-fbbf24.svg)](#drop-in-mcp-server)
 
 **English** | [简体中文](README_CN.md)
@@ -47,7 +47,7 @@ Traditional RAG tries to bolt external memory onto LLMs using three destructive 
 
 **PageVM treats external knowledge like an OS Virtual Memory subsystem:**
 
-- **Compressed Self-Index (`Disk Swap`)**: Pure-Rust linear-time `SA-IS` + Burrows-Wheeler Transform + parallel top-down Huffman Wavelet Tree with 2048-bit bidirectional SIMD (`AVX2`/`POPCNT`/`NEON`) & SWAR popcount superblocks + bit-packed sampled `SA`/`ISA` + compact binary varint Page Table (`PVM1` v4, 8-byte-aligned for zero-copy `--mmap`, backward-compatible with v3). **No raw text copy is stored on disk** — `.pvm` files shrink to **38.6–45.7% of raw size** (`34.4–41.4%` FM-Index core) while reconstructing every byte **100% losslessly** (`pagevm export`) and answering exact substring counts in **`O(|pattern|)` microseconds**.
+- **Compressed Self-Index (`Disk Swap`)**: Pure-Rust linear-time `SA-IS` + Burrows-Wheeler Transform + parallel top-down Huffman Wavelet Tree with 2048-bit bidirectional SIMD (`AVX2`/`POPCNT`/`NEON`) & SWAR popcount superblocks + bit-packed sampled `SA`/`ISA` + demand-paged 64-doc deflate Page Table (`PVM1` v5, 8-byte-aligned for zero-copy `--mmap` in **`1.8–2.8 ms`**, backward-compatible with v3/v4). **No raw text copy is stored on disk** — `.pvm` files shrink to **39.2–45.7% of raw size** (`38.6%` in v3/v4, `34.4–41.4%` FM-Index core) while reconstructing every byte **100% losslessly** (`pagevm export`) and answering exact substring counts in **`O(|pattern|)` microseconds**.
 - **Native Structural Page Table (`MMU`)**: Parses Markdown heading trees (with YAML frontmatter & code-fence safety), source code symbols (Rust, Python, TS/JS incl. arrow functions, Go, Java, C/C++, C#), JSON, SQL DDL, TOML/YAML/HTML, and cross-document backlinks in milliseconds — **zero LLM API calls to ingest**.
 - **Working-Memory Pager & Context GC (`RAM`)**: Mount intact pages (`doc.md#p4`) under a strict token budget with `pin` and automatic LRU eviction. Implements the **MemR³ Evidence-Gap State Machine** (`retrieve → page_in → record_evidence → evict → answer`), masking digested pages into 1-line stubs while retaining verified evidence IDs.
 - **Verbatim Citation Proofs**: Every recorded quote is checked directly against the compressed FM-Index — fabricated citations are immediately flagged `UNVERIFIED`.
@@ -166,6 +166,7 @@ cargo install --path .
 ```bash
 # 1. Index (zero LLM calls, multi-core, respects .gitignore automatically)
 pagevm index ./examples/sample_kb
+# Add `--extract-docs` to also ingest `.docx` headings/tables (built-in) & `.pdf` (via `pdftotext` if on PATH)
 # For large repos, shard SA-IS across CPU cores (up to ~39 MiB/s; compact later with `pagevm sleep`):
 # pagevm index /path/to/large-repo --sa-rate 64 --isa-rate 128 --max-segment-mb 4 --no-dupes
 
@@ -309,16 +310,16 @@ Every retrieval design makes trade-offs. Here is where PageVM is **not** magic:
 - **Tiny corpora (`< ~50 KiB`)**: Fixed Huffman Wavelet Tree & `C[]` table headers (~10 KiB) make `.pvm` larger than raw text on a handful of tiny notes. Sub-raw compression (`~39–46%`) kicks in once your corpus reaches hundreds of KiB / MiB.
 - **Pure paraphrase queries without shared vocabulary**: Searching `"automobile"` will not directly hit a doc that only says `"car"` in a single lexical call. Pair PageVM with an LLM reasoning loop (`pagevm ask` or MCP agent) that navigates the `vm_tree` hierarchy and tries alternate terms — just like a human engineer reading docs.
 - **Single-node segment sizing**: Current `.pvm` segments use `u32` internal coordinates (safe up to ~2 GiB per segment, multi-segment stores can hold more). Zero-copy `--mmap` keeps `FmIndex` bytes demand-paged in the OS page cache; distributed multi-TB sharding is outside the current single-binary scope.
-- **Binary document formats (PDF / DOCX)**: Convert PDFs/Office docs to Markdown or text first (e.g., via `pdftotext`, `marker`, or `docling`) so PageVM can preserve native heading layout.
+- **Binary document formats (DOCX / PDF)**: Pass `--extract-docs` to extract headings, lists, and GFM tables natively from `.docx` files (pure Rust, zero new crates, stored as `<file>.docx.md`) and text from `.pdf` files when `pdftotext` is on `PATH`. Complex scanned PDFs still benefit from OCR/layout tools such as `marker` or `docling`.
 
 ---
 
 ## Roadmap
 
-- [x] `mmap`-backed `.pvm` segment reader for low-RAM multi-gigabyte corpora (`v0.4.0`, `--mmap` / `--verify`, `PVM1` v4)
+- [x] `mmap`-backed `.pvm` segment reader & demand-paged `PMV2` lazy Page Table (`v0.4.0` / `v0.6.0`, `--mmap` / `--verify`, `PVM1` v5, `1.8–2.8 ms` full open)
 - [x] Optional SIMD / AVX2 / NEON popcount rank kernel in `CompactBitVec` (`v0.4.0`, runtime-detected, zero external crates)
 - [ ] Optional `tree-sitter` parser feature for deeper AST symbol & call-graph pages
-- [ ] Built-in PDF / DOCX layout-preserving ingestion adapter
+- [x] Built-in DOCX layout-preserving extractor & optional `pdftotext` PDF bridge (`v0.6.0`, `--extract-docs`, zero new crates)
 - [ ] Native PyO3 / `pip install pagevm` prebuilt wheels & Homebrew formula
 - [x] Standardized Multi-Hop QA & Repository QA evaluation harness (`v0.5.0`, `scripts/bench_rag_eval.py`)
 

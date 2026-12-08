@@ -2,6 +2,35 @@
 
 All notable changes to **PageVM** are documented here.
 
+## [0.6.0] - 2026-12-09
+
+### Added
+- **Demand-paged `PMV2` lazy Page Table (`PVM1` v5, closes #4, `src/mmu/page_table.rs`, `src/mmu/store.rs`)**:
+  - Splits `SegmentMeta` into independently raw-deflate-compressed **64-doc blocks** (`META_BLOCK_DOCS = 64`) preceded by a 76-byte `PMV2` summary header (`44 + 76 = 120`, 8-byte aligned!) and zero-copy 8-byte-aligned `doc_spans` (`(fm_start, byte_len)`) and `block_table` (`(rel_offset, byte_len)`) directories borrowed straight out of `MmapRegion` via `AlignedBuf<u64>`.
+  - `Segment::open_mmap` performs **zero Page Table decompression at open time** (`0/N` blocks inflated). `stat()`, `doctor`, and `count()` (even with tombstones!) read summary counters and binary-search `doc_spans` with **zero block inflation**; `read_doc()`, `read_page()`, `locate()`, and `verify_quote()` lazily inflate only the specific 64-doc block(s) touched into lock-free `OnceLock<Vec<DocEntry>>` slots; full scans (`live_docs()`, `export_all()`) preload remaining uncached blocks in parallel via `std::thread::scope`.
+  - Updated `search_pages()` filename boosting to scan already-resident `manifest.docs` keys so untouched Page Table blocks stay cold during unique-term searches.
+  - Added `Segment::is_meta_lazy()`, `loaded_meta_blocks()`, `preload_all_docs()`, `materialize_meta()`, `write_pvm_v4()`, and `VmStore::is_meta_lazy()` / `loaded_meta_blocks()`.
+  - **100% backward-compatible with legacy `PVM1` v3 and v4 stores** (`read_pvm` and `open_mmap` detect and open v3/v4 transparently; `pagevm doctor` flags legacy segments and suggests `pagevm sleep` to upgrade in-place).
+- **Zero-dependency layout-preserving `.docx` extractor + optional `pdftotext` PDF bridge (closes #6, `src/mmu/docx.rs`)**:
+  - Enabled explicitly via `pagevm index --extract-docs` (`IndexOptions::extract_docs = true`) so default raw-byte lossless indexing is unchanged.
+  - Pure-Rust ZIP reader (store `0` + `flate2` DEFLATE `8`, CRC32 verified, 64 MiB uncompressed zip-bomb guard) + WordprocessingML XML → Markdown converter preserving `Title` / `Subtitle` / `Heading1..6` / `标题 1..6`, list items (`<w:numPr>`), GFM tables (`<w:tbl>` with `|` escaping), XML numeric/named entities (incl. Unicode/emoji), while skipping tracked deletions (`<w:del>` / `<w:delText>`).
+  - Optional external `pdftotext -layout -enc UTF-8` bridge for `.pdf` files when `pdftotext` is installed on `PATH` (gracefully skips as binary otherwise).
+  - Extracted artifacts are stored under `<file>.docx.md` / `<file>.pdf.txt` with SHA-256 of extracted UTF-8 bytes so native Markdown heading pages parse cleanly and `pagevm export` emits valid openable files with 100% SHA-256 verification.
+
+### Performance
+- **Full `VmStore::open_mmap()` cold open (`SA/64 ISA/128`, Ryzen 7 7800X3D)**:
+  - `hello-algo` (`8.44 MiB`, `3,276` docs, `9,140` pages): `v0.4` full `mmap` `8.1–8.6 ms` → **`1.84 ms`** (**`4.5×`** faster than `v0.4` mmap, **`6.0×`** faster than heap `11.05 ms`; `+CRC32 --verify`: **`2.67 ms`** vs `8.7–9.2 ms`). Size delta: `+45.5 KiB` (`38.64% → 39.17%` of raw).
+  - `new-api` (`28.05 MiB`, `2,802` docs, `23,824` pages): `v0.4` full `mmap` `19.4–20.0 ms` → **`2.76 ms`** (**`7.1×`** faster than `v0.4` mmap, **`10.0×`** faster than heap `27.61 ms`; `+CRC32 --verify`: **`5.47 ms`** vs `21.5–21.8 ms`). Size delta: **`+51.4 KiB` (`41.79% → 41.97%` of raw, +0.18%)**. *(~2.0 ms of `2.76 ms` is parsing `manifest.json`; `Segment::open_mmap` itself is `~0.77 ms`.)*
+- **Single-shot CLI wall-clock p50 on 28.05 MiB `new-api`** (7 runs, incl. ~32 ms Windows process startup):
+  - `stat`: `69.9 →` **`35.6 ms` (`-49.1%`)**
+  - `count "channel"`: `68.8 →` **`37.0 ms` (`-46.2%`)**
+  - `search "RelayFormat" --exact -n 5`: `70.3 →` **`42.6 ms` (`-39.4%`)**
+  - `read README.md#p0` (4,426 tokens): `71.6 →` **`49.3 ms` (`-31.1%`)**
+  - `search "channel rate limit" -n 5`: `72.6 →` **`65.7 ms` (`-9.5%`)** *(broad common terms sample across most 64-doc blocks)*.
+
+### Tests
+- Added 2 integration tests (**23 total Rust tests**): `test_pvm_v5_lazy_paged_meta_zero_inflate_on_open_and_single_block_read` and `test_docx_zero_dep_zip_heading_table_extraction_and_index` (incl. `PVM1` v3 & v4 backward-compat checks and zip-bomb cap verification). Zero new external Rust crates.
+
 ## [0.5.0] - 2026-12-09
 
 ### Added

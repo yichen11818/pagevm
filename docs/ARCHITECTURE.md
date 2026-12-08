@@ -28,18 +28,19 @@ PageVM replaces that entire stack with a single **lossless compressed self-index
    - `range_frequencies(lo, hi)` answers exact preceding-byte distributions in `O(k log σ)`.
    - `lf_step()` uses unchecked `c_table` indexing guaranteed sound by load-time leaf validation (`sym < ALPHABET_SIZE`).
 
-## 2. Binary `.pvm` Segment Format (`PVM1` v4, `src/mmu/page_table.rs`)
+## 2. Binary `.pvm` Segment Format (`PVM1` v5, `src/mmu/page_table.rs`)
 
 ```text
 +--------+---------+-------+------------+-----------+----------+--------+-------------------------------+-----------+------------------+--------+
-| "PVM1" | version | flags | segment_id | raw_bytes | meta_len | fm_len | gzip4(varint-bin SegmentMeta) | pad (0..7)| FmIndex binary   | CRC32  |
-|  4 B   |  4 B(4) |  4 B  |    8 B     |    8 B    |   8 B    |  8 B   |          meta_len B           | align-8 B |    fm_len B      |  4 B   |
+| "PVM1" | version | flags | segment_id | raw_bytes | meta_len | fm_len | PMV2 paged-block SegmentMeta  | pad (0..7)| FmIndex binary   | CRC32  |
+|  4 B   |  4 B(5) |  4 B  |    8 B     |    8 B    |   8 B    |  8 B   |          meta_len B           | align-8 B |    fm_len B      |  4 B   |
 +--------+---------+-------+------------+-----------+----------+--------+-------------------------------+-----------+------------------+--------+
 ```
 
-- **8-Byte Aligned Zero-Copy `mmap` (`PVM1` v4, `flags & 1`)**: Inserts `0..7` zero padding bytes after the compressed Page Table (covered by CRC32) and aligns wavelet node headers (`8 B`), `CompactBitVec` superblocks/payloads, and `PackedInts` (`16 B` header) to 8-byte boundaries (`+717–751 B`, `< 0.02%` total size overhead). With `--mmap`, little-endian hosts borrow `&[SuperBlock]` and `&[u64]` slices directly from the OS page cache via branchless `AlignedBuf<T>` (`src/index/mmap.rs`, zero external crates). Legacy **`PVM1` v3** segments remain transparently readable (falling back to unaligned copy on `--mmap`).
-- **Compact Binary Varint Page Table**: Uses unsigned LEB128 varints and zigzag delta encoding (`line_anchors`, `repeated_blocks.offsets`), 1-byte `PageKind` and common language enum codes, raw 32-byte SHA-256 digests, and a 1-byte `DocMetadata` presence bitmask. Redundant fields (`page.addr`, `page.children`, `CrossRef.source_doc`) are omitted on disk and deterministically reconstructed during load — cutting Page Table size by **34–37%** and cold-load time by **2.4×–2.8×** vs JSON.
-- **Zero-Metadata Fast Path & CRC32**: `write_pvm()` streams header, compressed metadata, alignment pad, and FM-Index payload through a CRC32 tee writer without duplicating buffers. Heap `VmStore::open()` always verifies CRC32; `--mmap` makes full-file CRC32 opt-in via `--verify` so cold queries avoid faulting untouched pages, and `pagevm --mmap count` skips gzip-decoding `SegmentMeta` altogether (`open_mmap_fm_only`) when there are no tombstones.
+- **Demand-Paged `PMV2` Lazy Page Table (`PVM1` v5, `flags & 2`)**: Starts with a `76 B` summary header (`44 + 76 = 120`, 8-byte aligned) carrying exact `total_pages`, `total_lines`, `total_est_tokens`, and `repeated_blocks_count`, followed by two zero-copy 8-byte-aligned `u64` arrays: `doc_spans` (`(fm_start, byte_len)`) and `block_table` (`(rel_offset, byte_len)`), then independently raw-deflate-compressed **64-doc blocks** (`META_BLOCK_DOCS = 64`) and a separate `repeated_blocks` deflate slice. Under `--mmap`, `open_mmap()` inflates **0 blocks** (`1.84 ms` on `hello-algo`, `2.76 ms` on 28.05 MiB `new-api` incl. `manifest.json` — **7.1×** faster than `v4` monolithic gzip!); `read_doc`, `locate`, and `verify_quote` lazily inflate only touched blocks into lock-free `OnceLock<Vec<DocEntry>>` slots, while full scans (`live_docs`, `export_all`) inflate uncached blocks in parallel via `std::thread::scope`.
+- **8-Byte Aligned Zero-Copy `FmIndex` (`flags & 1`)**: Inserts `0..7` zero padding bytes after `meta_blob` (covered by CRC32) and aligns wavelet node headers (`8 B`), `CompactBitVec` superblocks/payloads, and `PackedInts` (`16 B` header) to 8-byte boundaries. Little-endian hosts borrow `&[SuperBlock]` and `&[u64]` slices directly from the OS page cache via branchless `AlignedBuf<T>` (`src/index/mmap.rs`, zero external crates). Legacy **`PVM1` v3 and v4** segments remain transparently readable without re-indexing (`pagevm sleep` upgrades them to v5 in-place).
+- **Compact Binary Varint Doc Codec**: Uses unsigned LEB128 varints and zigzag delta encoding (`line_anchors`, `repeated_blocks.offsets`), 1-byte `PageKind` and common language enum codes, raw 32-byte SHA-256 digests, and a 1-byte `DocMetadata` presence bitmask, omitting redundant `page.addr`, `page.children`, and `CrossRef.source_doc` fields (rebuilt deterministically per block).
+- **Streaming CRC32**: `write_pvm()` hashes header, `meta_blob`, alignment pad, and FM-Index payload directly via a CRC32 writer without duplicating buffers. Heap `VmStore::open()` always verifies CRC32; `--mmap` makes full-file CRC32 opt-in via `--verify` (`2.67–5.47 ms` on `hello-algo` / `new-api`).
 
 ## 3. Zero-Chunk Structural Page Table (`src/mmu/parser.rs`)
 
