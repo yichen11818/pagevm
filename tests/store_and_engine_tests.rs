@@ -608,20 +608,30 @@ fn test_mmap_zero_copy_v4_compat_v3_verify_and_compact() {
         1
     );
 
-    // 3. Legacy PVM1 v3 file reads cleanly via BOTH read_pvm and open_mmap (unaligned fallback).
+    // 3. Legacy PVM1 v3 & v4 files read cleanly via BOTH read_pvm and open_mmap.
     let heap_seg = Segment::read_pvm(fs::File::open(&seg_file).unwrap()).unwrap();
+    let heap_meta = heap_seg.materialize_meta();
     let v3_path = store_dir.join("legacy_v3.pvm");
     {
         let mut f = fs::File::create(&v3_path).unwrap();
-        Segment::write_pvm_v3(&heap_seg.meta, &heap_seg.fm, &mut f).unwrap();
+        Segment::write_pvm_v3(&heap_meta, &heap_seg.fm, &mut f).unwrap();
     }
     let v3_heap = Segment::read_pvm(fs::File::open(&v3_path).unwrap()).unwrap();
     let v3_mm = Segment::open_mmap(&v3_path, true).unwrap();
     assert_eq!(v3_heap.fm.total_len(), v3_mm.fm.total_len());
     assert_eq!(
-        v3_heap.fm.extract_range(0, heap_seg.meta.docs[0].byte_len),
-        v3_mm.fm.extract_range(0, heap_seg.meta.docs[0].byte_len)
+        v3_heap.fm.extract_range(0, heap_meta.docs[0].byte_len),
+        v3_mm.fm.extract_range(0, heap_meta.docs[0].byte_len)
     );
+    let v4_path = store_dir.join("legacy_v4.pvm");
+    {
+        let mut f = fs::File::create(&v4_path).unwrap();
+        Segment::write_pvm_v4(&heap_meta, &heap_seg.fm, &mut f).unwrap();
+    }
+    let v4_mm = Segment::open_mmap(&v4_path, true).unwrap();
+    assert_eq!(v4_mm.doc_count(), heap_meta.docs.len());
+    assert!(!v4_mm.is_meta_lazy());
+    drop(v4_mm);
     drop(v3_mm);
     fs::remove_file(&v3_path).unwrap();
 
@@ -844,7 +854,7 @@ fn test_mcp_setup_merge_backup_vscode_remove_and_doctor() {
     assert!(doc_rep.store.exists);
     assert!(doc_rep.store.healthy);
     assert!(doc_rep.store.crc_verified);
-    assert_eq!(doc_rep.store.segment_versions.get("v4").copied(), Some(1));
+    assert_eq!(doc_rep.store.segment_versions.get("v5").copied(), Some(1));
     assert!(doc_rep
         .mcp_clients
         .iter()
@@ -956,4 +966,220 @@ fn test_markdown_subdivide_keeps_fences_intact_and_verify_quote_high_freq_doc_fi
     drop(store);
     let _ = fs::remove_dir_all(&src);
     let _ = fs::remove_dir_all(&store_dir);
+}
+
+#[test]
+fn test_pvm_v5_lazy_paged_meta_zero_inflate_on_open_and_single_block_read() {
+    // 140 docs -> 3 independent 64-doc PMV2 blocks (64 + 64 + 12).
+    let src = temp_dir("lazy_meta_src");
+    let store_dir = temp_dir("lazy_meta_store");
+
+    for i in 0..140usize {
+        fs::write(
+            src.join(format!("doc_{i:03}.md")),
+            format!(
+                "# Document {i}\n\n## Details\nUnique token NEEDLE_LAZY_{i:03} ZQX{i:03}UNIQ for paged Page Table test.\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    {
+        let mut store = VmStore::open_or_create(&store_dir, 32, 64).unwrap();
+        let rep = store
+            .index_path(
+                &src,
+                &IndexOptions {
+                    detect_dupes_min_len: None,
+                    ..IndexOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(rep.added, 140);
+    }
+
+    // Open via mmap: MUST keep 0 of 3 Page Table blocks inflated!
+    let mm = VmStore::open_mmap(&store_dir, true).unwrap();
+    assert!(mm.is_meta_lazy(), "expected PVM1 v5 lazy Page Table");
+    assert_eq!(mm.loaded_meta_blocks(), (0, 3));
+
+    // O(1) stats() and exact count() MUST still inflate 0 blocks!
+    let st = mm.stats();
+    assert_eq!(st.live_docs, 140);
+    assert!(st.total_pages >= 140 * 3);
+    assert_eq!(mm.count("NEEDLE_LAZY_135", false), 1);
+    assert_eq!(mm.loaded_meta_blocks(), (0, 3));
+
+    // Reading doc #135 inflates ONLY block #2 (1 of 3 blocks)!
+    let content = mm.read_doc("doc_135.md").unwrap();
+    assert!(content.contains("NEEDLE_LAZY_135"));
+    assert_eq!(mm.loaded_meta_blocks(), (1, 3));
+
+    // Searching for a unique token (without shared snake_case sub-tokens) keeps untouched blocks cold!
+    let hits = mm.search_pages("ZQX135UNIQ", false, 5);
+    assert_eq!(hits[0].doc_path, "doc_135.md");
+    assert_eq!(mm.loaded_meta_blocks(), (1, 3));
+
+    // Locating inside doc #002 inflates block #0 (2 of 3 blocks; block #1 stays cold!).
+    let (cnt, locs) = mm.locate("NEEDLE_LAZY_002", false, 5, 24);
+    assert_eq!(cnt, 1);
+    assert_eq!(locs[0].doc_path, "doc_002.md");
+    assert_eq!(mm.loaded_meta_blocks(), (2, 3));
+
+    // Full live_docs() preloads all 3 blocks cleanly.
+    assert_eq!(mm.live_docs().len(), 140);
+    assert_eq!(mm.loaded_meta_blocks(), (3, 3));
+
+    // Verify heap VmStore::open() matches stats identically.
+    let heap = VmStore::open(&store_dir).unwrap();
+    let hst = heap.stats();
+    assert_eq!(hst.live_docs, st.live_docs);
+    assert_eq!(hst.total_pages, st.total_pages);
+    assert_eq!(hst.total_lines, st.total_lines);
+    assert_eq!(hst.live_raw_bytes, st.live_raw_bytes);
+
+    drop(mm);
+    drop(heap);
+    let _ = fs::remove_dir_all(&src);
+    let _ = fs::remove_dir_all(&store_dir);
+}
+
+#[test]
+fn test_docx_zero_dep_zip_heading_table_extraction_and_index() {
+    use crc32fast::Hasher as Crc32;
+    use flate2::write::DeflateEncoder;
+    use flate2::Compression;
+    use pagevm::mmu::docx::{extract_docx_to_markdown, extract_zip_entry};
+    use std::io::Write;
+
+    fn build_single_file_zip(name: &str, payload: &[u8], deflate: bool) -> Vec<u8> {
+        let mut crc_h = Crc32::new();
+        crc_h.update(payload);
+        let crc = crc_h.finalize();
+        let (method, comp): (u16, Vec<u8>) = if deflate {
+            let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(payload).unwrap();
+            (8, enc.finish().unwrap())
+        } else {
+            (0, payload.to_vec())
+        };
+        let nb = name.as_bytes();
+        let mut out = Vec::new();
+        // Local file header
+        out.extend_from_slice(&[0x50, 0x4B, 0x03, 0x04]);
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&method.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(nb);
+        out.extend_from_slice(&comp);
+
+        let cd_off = out.len() as u32;
+        // Central directory entry
+        out.extend_from_slice(&[0x50, 0x4B, 0x01, 0x02]);
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&method.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // local_off = 0
+        out.extend_from_slice(nb);
+        let cd_size = out.len() as u32 - cd_off;
+
+        // End of central directory
+        out.extend_from_slice(&[0x50, 0x4B, 0x05, 0x06]);
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_off.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:pPr><w:pStyle w:val="Title"/></w:pPr><w:r><w:t>Auth &amp; Billing Spec</w:t></w:r></w:p>
+    <w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>令牌策略 &#x1F680;</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Access TTL is 15 minutes (</w:t></w:r><w:del><w:delText>OLD_60_MIN</w:delText></w:del><w:r><w:t>ERR_DOCX_4019).</w:t></w:r></w:p>
+    <w:p><w:pPr><w:numPr><w:ilvl w:val="0"/></w:numPr></w:pPr><w:r><w:t>Rotate keys &lt;every 30d&gt;</w:t></w:r></w:p>
+    <w:tbl>
+      <w:tr><w:tc><w:p><w:r><w:t>Tier</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Rate</w:t></w:r></w:p></w:tc></w:tr>
+      <w:tr><w:tc><w:p><w:r><w:t>Pro|Max</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>1000/s</w:t></w:r></w:p></w:tc></w:tr>
+    </w:tbl>
+  </w:body>
+</w:document>"#;
+
+    let docx_bytes = build_single_file_zip("word/document.xml", xml.as_bytes(), true);
+    let md = extract_docx_to_markdown(&docx_bytes).unwrap();
+    assert!(md.contains("# Auth & Billing Spec"));
+    assert!(md.contains("## 令牌策略 🚀"));
+    assert!(md.contains("ERR_DOCX_4019"));
+    assert!(
+        !md.contains("OLD_60_MIN"),
+        "tracked deletions must be skipped"
+    );
+    assert!(md.contains("- Rotate keys <every 30d>"));
+    assert!(md.contains("| Tier | Rate |"));
+    assert!(md.contains("| Pro\\|Max | 1000/s |"));
+
+    // Zip-bomb uncompressed cap must reject oversized entries cleanly.
+    assert!(extract_zip_entry(&docx_bytes, "word/document.xml", 32).is_err());
+
+    // End-to-end indexing: skipped by default, extracted cleanly with `extract_docs: true`.
+    let src = temp_dir("docx_src");
+    let store_dir = temp_dir("docx_store");
+    let export_dir = temp_dir("docx_export");
+    fs::write(src.join("spec.docx"), &docx_bytes).unwrap();
+
+    let mut store = VmStore::open_or_create(&store_dir, 32, 64).unwrap();
+    let r_default = store.index_path(&src, &IndexOptions::default()).unwrap();
+    assert_eq!(r_default.added, 0);
+    assert_eq!(r_default.skipped_binary, 1);
+
+    let r_ext = store
+        .index_path(
+            &src,
+            &IndexOptions {
+                extract_docs: true,
+                ..IndexOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(r_ext.added, 1);
+    assert_eq!(store.count("ERR_DOCX_4019", false), 1);
+    assert_eq!(store.count("令牌策略", false), 1);
+    let live = store.live_docs();
+    assert_eq!(live[0].path, "spec.docx.md");
+    assert!(
+        live[0].pages.len() >= 3,
+        "expected native Markdown heading pages parsed from .docx, got {}",
+        live[0].pages.len()
+    );
+    let exp = store.export_all(&export_dir, true).unwrap();
+    assert_eq!(exp.sha256_verified, 1);
+    assert_eq!(exp.sha256_mismatches, 0);
+
+    drop(store);
+    let _ = fs::remove_dir_all(&src);
+    let _ = fs::remove_dir_all(&store_dir);
+    let _ = fs::remove_dir_all(&export_dir);
 }

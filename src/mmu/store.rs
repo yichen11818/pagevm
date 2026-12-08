@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{PageVmError, Result};
 use crate::index::{FmBuildTimings, FmIndex};
+use crate::mmu::docx::{extract_docx_to_markdown, extract_pdf_via_pdftotext};
 use crate::mmu::page_table::{
     CrossRef, DocEntry, PageEntry, Segment, SegmentMeta, LINE_ANCHOR_STRIDE,
 };
@@ -146,7 +147,12 @@ struct BuiltSegment {
     write_ms: f64,
 }
 
-fn scan_candidate(rel_str: String, full_path: &Path, max_file_bytes: usize) -> ScannedFile {
+fn scan_candidate(
+    rel_str: String,
+    full_path: &Path,
+    max_file_bytes: usize,
+    extract_docs: bool,
+) -> ScannedFile {
     let meta = match fs::metadata(full_path) {
         Ok(m) => m,
         Err(_) => return ScannedFile::SkipErr,
@@ -154,6 +160,50 @@ fn scan_candidate(rel_str: String, full_path: &Path, max_file_bytes: usize) -> S
     if meta.len() as usize > max_file_bytes {
         return ScannedFile::TooLarge;
     }
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    if extract_docs {
+        let lower = rel_str.to_ascii_lowercase();
+        if lower.ends_with(".docx") {
+            let raw = match fs::read(full_path) {
+                Ok(b) => b,
+                Err(_) => return ScannedFile::SkipErr,
+            };
+            return match extract_docx_to_markdown(&raw) {
+                Ok(md) if !md.is_empty() => {
+                    let bytes = md.into_bytes();
+                    let hash = sha256_hex(&bytes);
+                    ScannedFile::Ready(PendingDoc {
+                        path: format!("{rel_str}.md"),
+                        bytes,
+                        hash,
+                        mtime,
+                    })
+                }
+                _ => ScannedFile::Binary,
+            };
+        }
+        if lower.ends_with(".pdf") {
+            return match extract_pdf_via_pdftotext(full_path, max_file_bytes) {
+                Some(bytes) => {
+                    let hash = sha256_hex(&bytes);
+                    ScannedFile::Ready(PendingDoc {
+                        path: format!("{rel_str}.txt"),
+                        bytes,
+                        hash,
+                        mtime,
+                    })
+                }
+                None => ScannedFile::Binary,
+            };
+        }
+    }
+
     let bytes = match fs::read(full_path) {
         Ok(b) => b,
         Err(_) => return ScannedFile::SkipErr,
@@ -162,12 +212,6 @@ fn scan_candidate(rel_str: String, full_path: &Path, max_file_bytes: usize) -> S
         return ScannedFile::Binary;
     }
     let hash = sha256_hex(&bytes);
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
     ScannedFile::Ready(PendingDoc {
         path: rel_str,
         bytes,
@@ -285,13 +329,13 @@ fn build_and_write_segment(
 
     Ok(BuiltSegment {
         filename,
-        segment: Segment {
+        segment: Segment::from_eager(
             meta,
             fm,
             file_bytes,
             meta_compressed_bytes,
             fm_serialized_bytes,
-        },
+        ),
         fm_timings,
         parse_ms,
         write_ms,
@@ -336,6 +380,10 @@ pub struct IndexOptions {
     pub prune_deleted: bool,
     pub detect_dupes_min_len: Option<usize>,
     pub respect_gitignore: bool,
+    /// Extract layout-preserving Markdown from `.docx` files (pure Rust, zero new crates)
+    /// and text from `.pdf` files when `pdftotext` is available on `PATH`.
+    /// Stored under `<file>.docx.md` / `<file>.pdf.txt` so SHA-256 `export` stays valid & honest.
+    pub extract_docs: bool,
 }
 
 impl Default for IndexOptions {
@@ -348,6 +396,7 @@ impl Default for IndexOptions {
             prune_deleted: false,
             detect_dupes_min_len: Some(120),
             respect_gitignore: true,
+            extract_docs: false,
         }
     }
 }
@@ -831,6 +880,7 @@ impl VmStore {
 
         let t_read = Instant::now();
         let max_file_bytes = opts.max_file_bytes;
+        let extract_docs = opts.extract_docs;
         let workers = worker_count(8);
         let scanned: Vec<ScannedFile> = if workers > 1 && candidates.len() >= 16 {
             let n = candidates.len();
@@ -843,7 +893,12 @@ impl VmStore {
                             chunk
                                 .iter()
                                 .map(|(rel_str, full_path)| {
-                                    scan_candidate(rel_str.clone(), full_path, max_file_bytes)
+                                    scan_candidate(
+                                        rel_str.clone(),
+                                        full_path,
+                                        max_file_bytes,
+                                        extract_docs,
+                                    )
                                 })
                                 .collect::<Vec<_>>()
                         })
@@ -858,7 +913,9 @@ impl VmStore {
         } else {
             candidates
                 .into_iter()
-                .map(|(rel_str, full_path)| scan_candidate(rel_str, &full_path, max_file_bytes))
+                .map(|(rel_str, full_path)| {
+                    scan_candidate(rel_str, &full_path, max_file_bytes, extract_docs)
+                })
                 .collect()
         };
         report.timings.read_hash_ms = t_read.elapsed().as_secs_f64() * 1000.0;
@@ -1061,7 +1118,7 @@ impl VmStore {
         let mut total_bytes = 0u64;
         let mut timings = BuildPhaseTimings::default();
         for bs in built {
-            let seg_id = bs.segment.meta.segment_id;
+            let seg_id = bs.segment.segment_id();
             total_bytes += bs.segment.file_bytes;
             timings.sais_ms = timings.sais_ms.max(bs.fm_timings.sais_ms);
             timings.bwt_ms = timings.bwt_ms.max(bs.fm_timings.bwt_ms);
@@ -1070,7 +1127,7 @@ impl VmStore {
             timings.parse_ms = timings.parse_ms.max(bs.parse_ms);
             timings.write_ms = timings.write_ms.max(bs.write_ms);
 
-            for d in &bs.segment.meta.docs {
+            for d in bs.segment.iter_docs() {
                 if let Some(old) = self.manifest.docs.insert(
                     d.path.clone(),
                     ManifestDocRef {
@@ -1191,7 +1248,7 @@ impl VmStore {
         let file_bytes = built.segment.file_bytes;
 
         let mut new_doc_map = BTreeMap::new();
-        for d in &built.segment.meta.docs {
+        for d in built.segment.iter_docs() {
             new_doc_map.insert(
                 d.path.clone(),
                 ManifestDocRef {
@@ -1224,8 +1281,10 @@ impl VmStore {
     pub fn live_docs(&self) -> Vec<&DocEntry> {
         let mut out = Vec::with_capacity(self.manifest.docs.len());
         for seg in &self.segments {
-            for d in &seg.meta.docs {
-                if self.is_live(seg.meta.segment_id, d.doc_id) {
+            seg.preload_all_docs();
+            let sid = seg.segment_id();
+            for d in seg.iter_docs() {
+                if self.is_live(sid, d.doc_id) {
                     out.push(d);
                 }
             }
@@ -1234,14 +1293,31 @@ impl VmStore {
         out
     }
 
+    /// Return `(inflated_meta_blocks, total_meta_blocks)` summed across all segments.
+    pub fn loaded_meta_blocks(&self) -> (usize, usize) {
+        let mut loaded = 0usize;
+        let mut total = 0usize;
+        for seg in &self.segments {
+            let (l, t) = seg.loaded_meta_blocks();
+            loaded += l;
+            total += t;
+        }
+        (loaded, total)
+    }
+
+    /// True when every segment uses `PVM1` v5 demand-paged lazy Page Tables.
+    pub fn is_meta_lazy(&self) -> bool {
+        !self.segments.is_empty() && self.segments.iter().all(|s| s.is_meta_lazy())
+    }
+
     fn find_live_doc(&self, doc_path: &str) -> Option<(&Segment, &DocEntry)> {
         let norm = normalize_rel_path(Path::new(doc_path));
         let mref = self.manifest.docs.get(&norm)?;
         let seg = self
             .segments
             .iter()
-            .find(|s| s.meta.segment_id == mref.segment_id)?;
-        let doc = seg.meta.docs.get(mref.doc_id as usize)?;
+            .find(|s| s.segment_id() == mref.segment_id)?;
+        let doc = seg.doc(mref.doc_id as usize)?;
         Some((seg, doc))
     }
 
@@ -1539,25 +1615,17 @@ impl VmStore {
 
     #[inline]
     fn live_page_count(&self) -> usize {
-        if self.tombstone_set.is_empty() {
-            self.segments
-                .iter()
-                .flat_map(|s| s.meta.docs.iter())
-                .map(|d| d.pages.len())
-                .sum()
-        } else {
-            self.segments
-                .iter()
-                .flat_map(|s| {
-                    let sid = s.meta.segment_id;
-                    s.meta
-                        .docs
-                        .iter()
-                        .filter(move |d| self.is_live(sid, d.doc_id))
-                })
-                .map(|d| d.pages.len())
-                .sum()
+        let mut total: usize = self.segments.iter().map(|s| s.summary().total_pages).sum();
+        if !self.tombstone_set.is_empty() {
+            for &(sid, did) in &self.tombstone_set {
+                if let Some(seg) = self.segments.iter().find(|s| s.segment_id() == sid) {
+                    if let Some(d) = seg.doc(did as usize) {
+                        total = total.saturating_sub(d.pages.len());
+                    }
+                }
+            }
         }
+        total
     }
 
     /// Exact `O(|pattern|)` occurrence count across live documents.
@@ -1568,7 +1636,8 @@ impl VmStore {
         }
         let mut total = 0u32;
         for seg in &self.segments {
-            let has_tomb = self.segment_has_tombstones(seg.meta.segment_id);
+            let sid = seg.segment_id();
+            let has_tomb = self.segment_has_tombstones(sid);
             if !has_tomb {
                 let (cnt, _) = Self::seg_search(seg, pat, case_insensitive, 0);
                 total = total.saturating_add(cnt);
@@ -1576,8 +1645,7 @@ impl VmStore {
                 let (_, offsets) = Self::seg_search(seg, pat, case_insensitive, usize::MAX);
                 for off in offsets {
                     if let Some((di, _)) = seg.resolve_offset(off) {
-                        let d = &seg.meta.docs[di];
-                        if self.is_live(seg.meta.segment_id, d.doc_id) {
+                        if self.is_live(sid, di as u32) {
                             total += 1;
                         }
                     }
@@ -1597,7 +1665,7 @@ impl VmStore {
         let mut total = 0u32;
         let mut out = Vec::new();
         for seg in &self.segments {
-            let sid = seg.meta.segment_id;
+            let sid = seg.segment_id();
             let remaining = limit.saturating_sub(out.len());
             let (cnt, offsets) = Self::seg_search(seg, pat, false, remaining);
             total = total.saturating_add(cnt);
@@ -1625,8 +1693,9 @@ impl VmStore {
         let mut sha256_mismatches = 0usize;
 
         for seg in &self.segments {
-            let sid = seg.meta.segment_id;
-            for doc in &seg.meta.docs {
+            seg.preload_all_docs();
+            let sid = seg.segment_id();
+            for doc in seg.iter_docs() {
                 if !self.is_live(sid, doc.doc_id) {
                     continue;
                 }
@@ -1687,33 +1756,15 @@ impl VmStore {
         let mut total = 0u32;
         let mut out = Vec::new();
         for seg in &self.segments {
-            let has_tomb = self.segment_has_tombstones(seg.meta.segment_id);
+            let sid = seg.segment_id();
+            let has_tomb = self.segment_has_tombstones(sid);
             let remaining = limit.saturating_sub(out.len());
             if !has_tomb {
                 let (cnt, offsets) = Self::seg_search(seg, pat, case_insensitive, remaining);
                 total = total.saturating_add(cnt);
                 for off in offsets {
                     if let Some((di, rel)) = seg.resolve_offset(off) {
-                        let doc = &seg.meta.docs[di];
-                        out.push(Self::build_hit_location(
-                            seg,
-                            doc,
-                            rel,
-                            pat.len() as u32,
-                            ctx_bytes,
-                        ));
-                    }
-                }
-            } else {
-                let (_, offsets) = Self::seg_search(seg, pat, case_insensitive, usize::MAX);
-                for off in offsets {
-                    if let Some((di, rel)) = seg.resolve_offset(off) {
-                        let doc = &seg.meta.docs[di];
-                        if !self.is_live(seg.meta.segment_id, doc.doc_id) {
-                            continue;
-                        }
-                        total += 1;
-                        if out.len() < limit {
+                        if let Some(doc) = seg.doc(di) {
                             out.push(Self::build_hit_location(
                                 seg,
                                 doc,
@@ -1721,6 +1772,27 @@ impl VmStore {
                                 pat.len() as u32,
                                 ctx_bytes,
                             ));
+                        }
+                    }
+                }
+            } else {
+                let (_, offsets) = Self::seg_search(seg, pat, case_insensitive, usize::MAX);
+                for off in offsets {
+                    if let Some((di, rel)) = seg.resolve_offset(off) {
+                        if !self.is_live(sid, di as u32) {
+                            continue;
+                        }
+                        total += 1;
+                        if out.len() < limit {
+                            if let Some(doc) = seg.doc(di) {
+                                out.push(Self::build_hit_location(
+                                    seg,
+                                    doc,
+                                    rel,
+                                    pat.len() as u32,
+                                    ctx_bytes,
+                                ));
+                            }
                         }
                     }
                 }
@@ -1798,14 +1870,17 @@ impl VmStore {
                 };
                 let (seg_cnt, offsets) = Self::seg_search_strided(seg, pat, case_insensitive, take);
                 raw_cnt = raw_cnt.saturating_add(seg_cnt);
+                let sid = seg.segment_id();
                 for off in offsets {
                     if let Some((doc_idx, rel)) = seg.resolve_offset(off) {
-                        let doc = &seg.meta.docs[doc_idx];
-                        if !self.is_live(seg.meta.segment_id, doc.doc_id) {
+                        if !self.is_live(sid, doc_idx as u32) {
                             continue;
                         }
+                        let Some(doc) = seg.doc(doc_idx) else {
+                            continue;
+                        };
                         let page = doc.deepest_page_at(rel);
-                        let key = (seg.meta.segment_id, doc.doc_id, page.local_id);
+                        let key = (sid, doc.doc_id, page.local_id);
                         let e = per_page_tf
                             .entry(key)
                             .or_insert_with(|| (seg_idx, doc_idx, page.local_id, Vec::new()));
@@ -1828,7 +1903,9 @@ impl VmStore {
             let term_base = idf * phrase_boost * len_boost * weight;
 
             for (key, (seg_idx, doc_idx, page_id, rels)) in per_page_tf {
-                let doc = &self.segments[seg_idx].meta.docs[doc_idx];
+                let Some(doc) = self.segments[seg_idx].doc(doc_idx) else {
+                    continue;
+                };
                 let page = &doc.pages[page_id as usize];
                 let tf = rels.len() as f64;
                 // BM25 TF saturation normalized softly by page token length.
@@ -1906,49 +1983,53 @@ impl VmStore {
             })
             .collect();
         if !path_needles.is_empty() {
-            for (seg_idx, seg) in self.segments.iter().enumerate() {
-                let sid = seg.meta.segment_id;
-                let has_tomb = self.segment_has_tombstones(sid);
-                for (doc_idx, doc) in seg.meta.docs.iter().enumerate() {
-                    if has_tomb && !self.is_live(sid, doc.doc_id) {
-                        continue;
+            // Scan already-resident `manifest.docs` keys so lazy `PVM1` v5 Page Table blocks are
+            // NEVER inflated for documents whose path didn't match any query term.
+            let seg_idx_by_id: HashMap<u64, usize> = self
+                .segments
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (s.segment_id(), i))
+                .collect();
+            for (doc_path, mref) in &self.manifest.docs {
+                let mut hit_any = false;
+                for (_, needle, _) in &path_needles {
+                    let matched = if case_insensitive {
+                        contains_ascii_icase(doc_path, needle)
+                    } else {
+                        doc_path.contains(needle.as_str())
+                    };
+                    if matched {
+                        hit_any = true;
+                        break;
                     }
-                    let mut hit_any = false;
-                    for (_, needle, _) in &path_needles {
-                        let matched = if case_insensitive {
-                            contains_ascii_icase(&doc.path, needle)
-                        } else {
-                            doc.path.contains(needle.as_str())
-                        };
-                        if matched {
-                            hit_any = true;
-                            break;
-                        }
-                    }
-                    if !hit_any {
-                        continue;
-                    }
-                    let key = (sid, doc.doc_id, 0u32);
-                    let acc = scores.entry(key).or_insert_with(|| Acc {
-                        seg_idx,
-                        doc_idx,
-                        page_id: 0,
-                        score: 0.0,
-                        matched_terms: HashSet::new(),
-                        total_hits: 0,
-                        first_rel_offset: 0,
-                        first_match_len: 0,
-                        sample_offsets: Vec::new(),
-                    });
-                    for (term, needle, w) in &path_needles {
-                        let matched = if case_insensitive {
-                            contains_ascii_icase(&doc.path, needle)
-                        } else {
-                            doc.path.contains(needle.as_str())
-                        };
-                        if matched && acc.matched_terms.insert((*term).clone()) {
-                            acc.score += 2.2 * w;
-                        }
+                }
+                if !hit_any {
+                    continue;
+                }
+                let Some(&seg_idx) = seg_idx_by_id.get(&mref.segment_id) else {
+                    continue;
+                };
+                let key = (mref.segment_id, mref.doc_id, 0u32);
+                let acc = scores.entry(key).or_insert_with(|| Acc {
+                    seg_idx,
+                    doc_idx: mref.doc_id as usize,
+                    page_id: 0,
+                    score: 0.0,
+                    matched_terms: HashSet::new(),
+                    total_hits: 0,
+                    first_rel_offset: 0,
+                    first_match_len: 0,
+                    sample_offsets: Vec::new(),
+                });
+                for (term, needle, w) in &path_needles {
+                    let matched = if case_insensitive {
+                        contains_ascii_icase(doc_path, needle)
+                    } else {
+                        doc_path.contains(needle.as_str())
+                    };
+                    if matched && acc.matched_terms.insert((*term).clone()) {
+                        acc.score += 2.2 * w;
                     }
                 }
             }
@@ -1973,7 +2054,9 @@ impl VmStore {
             let mut parent_aggs: HashMap<ParentKey, ParentAgg> = HashMap::new();
             for acc in scores.values() {
                 let seg = &self.segments[acc.seg_idx];
-                let doc = &seg.meta.docs[acc.doc_idx];
+                let Some(doc) = seg.doc(acc.doc_idx) else {
+                    continue;
+                };
                 let page = &doc.pages[acc.page_id as usize];
                 let Some(pid) = page.parent else {
                     continue;
@@ -1982,7 +2065,7 @@ impl VmStore {
                 if parent_page.est_tokens > 4096 {
                     continue;
                 }
-                let pkey = (seg.meta.segment_id, doc.doc_id, pid);
+                let pkey = (seg.segment_id(), doc.doc_id, pid);
                 let pa = parent_aggs.entry(pkey).or_insert_with(|| ParentAgg {
                     seg_idx: acc.seg_idx,
                     doc_idx: acc.doc_idx,
@@ -2066,9 +2149,9 @@ impl VmStore {
 
         ranked
             .into_iter()
-            .map(|acc| {
+            .filter_map(|acc| {
                 let seg = &self.segments[acc.seg_idx];
-                let doc = &seg.meta.docs[acc.doc_idx];
+                let doc = seg.doc(acc.doc_idx)?;
                 let page = &doc.pages[acc.page_id as usize];
                 let loc = Self::build_hit_location_inner(
                     seg,
@@ -2082,7 +2165,7 @@ impl VmStore {
                 let mut matched_terms: Vec<String> = acc.matched_terms.into_iter().collect();
                 matched_terms.sort();
                 let summary = self.sleep_state.page_summaries.get(&page.addr).cloned();
-                PageSearchHit {
+                Some(PageSearchHit {
                     page_addr: page.addr.clone(),
                     doc_path: doc.path.clone(),
                     title: page.title.clone(),
@@ -2097,7 +2180,7 @@ impl VmStore {
                     sample_lines,
                     snippet: loc.snippet,
                     summary,
-                }
+                })
             })
             .collect()
     }
@@ -2120,13 +2203,13 @@ impl VmStore {
             if lit.len() >= 3 && !pattern.starts_with("(?i)") {
                 let mut set = HashSet::new();
                 for seg in &self.segments {
+                    let sid = seg.segment_id();
                     let cnt = seg.fm.count(lit.as_bytes());
                     if cnt > 0 && cnt <= 20_000 {
                         for off in seg.fm.locate(lit.as_bytes(), cnt as usize) {
                             if let Some((di, _)) = seg.resolve_offset(off) {
-                                let d = &seg.meta.docs[di];
-                                if self.is_live(seg.meta.segment_id, d.doc_id) {
-                                    set.insert((seg.meta.segment_id, d.doc_id));
+                                if self.is_live(sid, di as u32) {
+                                    set.insert((sid, di as u32));
                                 }
                             }
                         }
@@ -2145,15 +2228,23 @@ impl VmStore {
 
         let mut results = Vec::new();
         for seg in &self.segments {
-            for doc in &seg.meta.docs {
-                if !self.is_live(seg.meta.segment_id, doc.doc_id) {
+            let sid = seg.segment_id();
+            if candidate_docs.is_none() {
+                seg.preload_all_docs();
+            }
+            for di in 0..seg.doc_count() {
+                let did = di as u32;
+                if !self.is_live(sid, did) {
                     continue;
                 }
                 if let Some(ref cset) = candidate_docs {
-                    if !cset.contains(&(seg.meta.segment_id, doc.doc_id)) {
+                    if !cset.contains(&(sid, did)) {
                         continue;
                     }
                 }
+                let Some(doc) = seg.doc(di) else {
+                    continue;
+                };
                 let raw = seg
                     .fm
                     .extract_range(doc.fm_start, doc.fm_start + doc.byte_len);
@@ -2318,14 +2409,17 @@ impl VmStore {
     pub fn duplicates(&self, limit: usize) -> Vec<ResolvedDuplicate> {
         let mut out = Vec::new();
         for seg in &self.segments {
-            for rb in &seg.meta.repeated_blocks {
+            let sid = seg.segment_id();
+            for rb in seg.repeated_blocks() {
                 let mut occs = Vec::new();
                 for &off in &rb.offsets {
                     if let Some((di, rel)) = seg.resolve_offset(off) {
-                        let d = &seg.meta.docs[di];
-                        if !self.is_live(seg.meta.segment_id, d.doc_id) {
+                        if !self.is_live(sid, di as u32) {
                             continue;
                         }
+                        let Some(d) = seg.doc(di) else {
+                            continue;
+                        };
                         let loc = Self::build_hit_location(seg, d, rel, 1, 0);
                         occs.push((d.path.clone(), loc.page_addr, loc.line));
                     }
@@ -2350,11 +2444,12 @@ impl VmStore {
     }
 
     pub fn stats(&self) -> StoreStats {
-        let live = self.live_docs();
-        let live_raw_bytes: u64 = live.iter().map(|d| d.byte_len as u64).sum();
-        let total_pages: usize = live.iter().map(|d| d.pages.len()).sum();
-        let total_lines: u64 = live.iter().map(|d| d.line_count as u64).sum();
-        let total_est_tokens: u64 = live.iter().map(|d| d.est_tokens as u64).sum();
+        // Compute in O(segments + tombstones) using PMV2 header counters so `pagevm --mmap stat`
+        // and `doctor` stay zero-decompression on tombstone-free `PVM1` v5 stores!
+        let mut live_raw_bytes = 0u64;
+        let mut total_pages = 0usize;
+        let mut total_lines = 0u64;
+        let mut total_est_tokens = 0u64;
 
         let mut total_pvm_bytes = 0u64;
         let mut fm_index_bytes = 0u64;
@@ -2365,6 +2460,13 @@ impl VmStore {
         let mut repeated_blocks = 0usize;
 
         for seg in &self.segments {
+            let sum = seg.summary();
+            live_raw_bytes += sum.raw_bytes;
+            total_pages += sum.total_pages;
+            total_lines += sum.total_lines;
+            total_est_tokens += sum.total_est_tokens;
+            repeated_blocks += sum.repeated_blocks_count;
+
             total_pvm_bytes += seg.file_bytes;
             fm_index_bytes += seg.fm_serialized_bytes;
             page_table_compressed_bytes += seg.meta_compressed_bytes;
@@ -2372,7 +2474,18 @@ impl VmStore {
             wavelet_bytes += bd.wavelet_bytes as u64;
             sampled_sa_bytes += bd.sampled_sa_bytes as u64;
             sampled_isa_bytes += bd.sampled_isa_bytes as u64;
-            repeated_blocks += seg.meta.repeated_blocks.len();
+        }
+        if !self.tombstone_set.is_empty() {
+            for &(sid, did) in &self.tombstone_set {
+                if let Some(seg) = self.segments.iter().find(|s| s.segment_id() == sid) {
+                    if let Some(d) = seg.doc(did as usize) {
+                        live_raw_bytes = live_raw_bytes.saturating_sub(d.byte_len as u64);
+                        total_pages = total_pages.saturating_sub(d.pages.len());
+                        total_lines = total_lines.saturating_sub(d.line_count as u64);
+                        total_est_tokens = total_est_tokens.saturating_sub(d.est_tokens as u64);
+                    }
+                }
+            }
         }
 
         let compression_ratio = if live_raw_bytes > 0 {
@@ -2389,7 +2502,7 @@ impl VmStore {
         StoreStats {
             store_path: self.root_dir.display().to_string(),
             segment_count: self.segments.len(),
-            live_docs: live.len(),
+            live_docs: self.manifest.docs.len(),
             tombstoned_docs: self.tombstone_set.len(),
             total_pages,
             total_lines,

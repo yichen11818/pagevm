@@ -14,7 +14,7 @@ use serde_json::{json, Map, Value};
 
 use crate::error::{PageVmError, Result};
 use crate::index::active_popcount_kernel;
-use crate::mmu::page_table::{PVM_MAGIC, PVM_VERSION, PVM_VERSION_V3};
+use crate::mmu::page_table::{PVM_MAGIC, PVM_VERSION, PVM_VERSION_V3, PVM_VERSION_V4};
 use crate::mmu::{OpenOptions, VmStore};
 
 /// Supported MCP host clients for automatic configuration.
@@ -498,9 +498,14 @@ fn inspect_store(store_path: &Path, verify_crc: bool) -> (StoreCheck, Vec<String
                 .get(&format!("v{PVM_VERSION_V3}"))
                 .copied()
                 .unwrap_or(0);
-            if v3_count > 0 {
+            let v4_count = versions
+                .get(&format!("v{PVM_VERSION_V4}"))
+                .copied()
+                .unwrap_or(0);
+            if v3_count > 0 || v4_count > 0 {
                 recs.push(format!(
-                    "{v3_count} legacy PVM1 v{PVM_VERSION_V3} segment(s) detected (works via unaligned copy). Run `pagevm sleep` to upgrade them in-place to 8-byte aligned v{PVM_VERSION} for zero-copy --mmap."
+                    "{} legacy PVM1 segment(s) detected (v3={v3_count}, v4={v4_count}; read transparently). Run `pagevm sleep` to upgrade in-place to v{PVM_VERSION} for sub-ms demand-paged --mmap Page Tables.",
+                    v3_count + v4_count
                 ));
             }
             if stats.tombstoned_docs > 0 {

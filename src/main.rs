@@ -116,6 +116,9 @@ enum Commands {
         /// Ignore .gitignore rules and scan all non-binary files.
         #[arg(long)]
         no_ignore: bool,
+        /// Extract layout-preserving Markdown from `.docx` (built-in) and text from `.pdf` (via `pdftotext` if on PATH).
+        #[arg(long)]
+        extract_docs: bool,
     },
     /// Remove (tombstone) a document from the active store.
     Remove {
@@ -347,6 +350,7 @@ fn run(cli: Cli) -> Result<()> {
             no_dupes,
             prune,
             no_ignore,
+            extract_docs,
         } => {
             let mut store =
                 VmStore::open_or_create_with_options(&cli.store, sa_rate, isa_rate, open_opts)?;
@@ -358,6 +362,7 @@ fn run(cli: Cli) -> Result<()> {
                 prune_deleted: prune,
                 detect_dupes_min_len: if no_dupes { None } else { Some(120) },
                 respect_gitignore: !no_ignore,
+                extract_docs,
             };
             let rep = store.index_path(&path, &opts)?;
             let stats = store.stats();
@@ -1075,7 +1080,7 @@ fn run(cli: Cli) -> Result<()> {
                     rep.popcount_kernel.green().bold()
                 );
                 println!(
-                    "  Segment format  : PVM1 v{} (v3 backward-compatible)",
+                    "  Segment format  : PVM1 v{} (v3/v4 backward-compatible)",
                     rep.current_pvm_version
                 );
                 println!("\n{}", "Store".bold());

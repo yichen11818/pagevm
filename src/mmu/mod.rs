@@ -1,3 +1,4 @@
+pub mod docx;
 pub mod page_table;
 pub mod parser;
 pub mod store;
