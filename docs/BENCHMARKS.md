@@ -20,9 +20,9 @@ cargo build --release
 - **CPU**: AMD Ryzen 7 7800X3D (8 cores / 16 threads @ 5.05 GHz; queries execute single-threaded, ingestion uses `std::thread::scope` capped at 8 workers)
 - **RAM**: 64 GiB DDR5
 - **OS**: Windows 11 Pro x86_64
-- **Rust**: `rustc 1.96.0` (`--release`, `opt-level = 3`, `lto = "thin"`, stripped single binary: `6,664,192` bytes / `6.36 MiB`, zero new crates)
-- **Format**: `PVM1` v3 (2048-bit bidirectional SWAR `CompactBitVec`, binary varint + zigzag-delta Page Table, `LINE_ANCHOR_STRIDE = 16`, `gzip` level 4)
-- **Version / Date**: `v0.2.0` (`2026-12-08`)
+- **Rust**: `rustc 1.96.0` (`--release`, `opt-level = 3`, `lto = "thin"`, stripped single binary: `6,960,640` bytes / `6.64 MiB`, zero new crates)
+- **Format**: `PVM1` v3 (2048-bit bidirectional SWAR `CompactBitVec`, binary varint + zigzag-delta Page Table, bidirectional `LINE_ANCHOR_STRIDE = 16`, `gzip` level 4)
+- **Version / Date**: `v0.3.0` (`2026-12-08`, format 100% compatible with `v0.2.0`)
 
 ## Detailed Results
 
@@ -58,27 +58,24 @@ cargo build --release
 
 | Corpus | Config | Segs | Queries | `count()` p50 / p95 | `raw_locate(10)`* p50 / p95 | `Store locate(10)`** p50 / p95 | `search_pages()` p50 / p95 | Page Extract p50 | Linear Scan p50 / p95 | `count()` Speedup |
 | :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pagevm` (self) | `SA/32 ISA/64` | 1 | 40 | **2.0** / 7.1 µs | **20.1** / 45.6 µs | 326.0 / 651.4 µs | **277.0** / 586.7 µs | 35.9 µs | 150.1 / 208.4 µs | **75.0×** |
-| `hello-algo` | `SA/32 ISA/64` | 1 | 50 | **3.2** / 6.0 µs | **26.0** / 64.2 µs | **296.3** / 976.9 µs | **605.9** / 1,152.9 µs | 241.3 µs | 2,472.8 / 3,164.3 µs | **772.8×** |
-| `hello-algo` | `SA/64 ISA/128` | 1 | 50 | **3.0** / 6.6 µs | **59.2** / 124.4 µs | **343.1** / 1,089.6 µs | **800.4** / 1,320.5 µs | 284.4 µs | 2,585.5 / 3,161.2 µs | **861.8×** |
-| `new-api` | `SA/64 ISA/128` | 1 | 50 | **5.9** / 11.0 µs | **198.6** / 480.6 µs | 1,204.8 / 1,903.3 µs | **1,436.0** / 2,403.0 µs | 190.4 µs | 10,302.3 / 12,747.3 µs | **1,746.2×** |
-| `new-api` | `SA/64 --no-dupes` | 1 | 50 | **5.1** / 9.0 µs | **181.8** / 363.4 µs | **1,022.7** / 1,824.8 µs | **1,292.5** / 1,764.6 µs | 162.1 µs | 10,151.0 / 12,982.2 µs | **1,990.4×** |
-| `new-api` | `SA/64 --max-segment-mb 4` | 8 | 50 | 41.2 / 62.8 µs | **170.2** / 359.1 µs | **818.1** / 1,443.8 µs | 1,518.6 / 2,075.2 µs | **101.0 µs** | 9,991.2 / 12,572.9 µs | 242.5× |
-| `new-api` | `SA/64 --max-segment-mb 4 --no-dupes` | 8 | 50 | 49.7 / 82.5 µs | 196.2 / 437.5 µs | 920.3 / 1,737.4 µs | 1,878.9 / 2,466.7 µs | **106.8 µs** | 10,275.1 / 13,388.1 µs | 206.7× |
+| `pagevm` (self, `582.6 KiB`) | `SA/32 ISA/64` | 1 | 40 | **2.2** / 4.7 µs | **21.3** / 46.2 µs | 338.2 / 748.0 µs | **277.6** / 463.1 µs | 48.2 µs | 181.7 / 243.7 µs | **82.6×** |
+| `hello-algo` (`8.44 MiB`) | `SA/32 ISA/64` | 1 | 50 | **3.3** / 8.0 µs | **26.0** / 69.5 µs | **254.3** / 1,147.8 µs | **456.6** / **784.6 µs** | 214.7 µs | 2,481.5 / 3,193.1 µs | **752.0×** |
+| `hello-algo` (`8.44 MiB`) | `SA/64 ISA/128` | 1 | 50 | **3.4** / 6.1 µs | **59.9** / 121.8 µs | **289.8** / 1,251.9 µs | **507.1** / **875.7 µs** | 214.9 µs | 2,471.4 / 3,208.3 µs | **726.9×** |
+| `new-api` (`28.05 MiB`) | `SA/64 ISA/128` | 1 | 50 | **5.2** / 9.0 µs | **180.9** / 373.6 µs | **988.4** / 2,026.1 µs | **1,031.0** / **1,305.0 µs** | **149.8 µs** | 10,440.7 / 13,022.1 µs | **2,007.8×** |
+| `new-api` (`28.05 MiB`) | `SA/64 --max-segment-mb 4 --no-dupes` | 8 | 50 | 47.9 / 89.2 µs | 191.9 / 406.3 µs | **791.3** / 1,522.0 µs | 1,454.0 / 2,183.8 µs | **105.8 µs** | 10,586.8 / 13,019.4 µs | 221.0× |
 
 *\*`raw_locate(10)`: pure FM-Index backward search + sampled `SA` offset resolution (no snippet extraction).*
 *\*\*`Store locate(10)`: full resolution straight from the compressed BWT in a single combined pass — `SA` offset recovery, enclosing structural page lookup, exact 1-indexed `(line, col)` via 16-line sparse anchors, and `±40 B` UTF-8 context snippet reconstruction.*
 
-### 4. Optimization Progression (`v0.1.0` → `PVM v2` → `v0.2.0 / PVM v3`)
+### 4. Optimization Progression (`v0.1.0` → `PVM v2` → `v0.2.0` → `v0.3.0`)
 
-| Corpus (`config`) | `.pvm` `% of Raw` (`v0.1.0` → `v2` → `v0.2.0`) | Page Table (`v2` → `v0.2.0`) | Build Time (`v2` → `v0.2.0`) | Cold Load (`v2` → `v0.2.0`) | `search_pages()` p50 / p95 (`v2` → `v0.2.0`) |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| `hello-algo` (`SA/32`) | 49.9% → 47.9% → **45.7%** | 555.3 → **366.6 KiB (-34.0%)** | 3,706.6 → **1,049.2 ms (3.5×)** | 27.7 → **10.0 ms (2.8×)** | 754.5 / 2,034.7 → **605.9 / 1,152.9 µs (-20% / -43%)** |
-| `hello-algo` (`SA/64`) | 42.9% → 40.8% → **38.6%** | 555.3 → **366.6 KiB (-34.0%)** | 3,561.3 → **1,013.9 ms (3.5×)** | 24.4 → **10.2 ms (2.4×)** | 867.9 / 2,986.8 → **800.4 / 1,320.5 µs (-8% / -56%)** |
-| `new-api` (`SA/64`, 1 seg) | 45.5% → 43.8% → **41.8%** | 1.50 MiB → **966.3 KiB (-37.1%)** | 6,448.7 → **3,471.9 ms (1.9×)** | 66.3 → **26.8 ms (2.5×)** | 3,706.7 / 9,157.5 → **1,436.0 / 2,403.0 µs (-61% / -74%)** |
-| `new-api` (`SA/64`, 8 seg) | 45.5% → 43.8% → **43.6%** | 1.50 MiB → **985.6 KiB (-35.8%)** | 6,448.7 → **889.2 ms (7.3×)** | 66.3 → **8.4 ms (7.9×)** | 3,706.7 / 9,157.5 → **1,518.6 / 2,075.2 µs (-59% / -77%)** |
+| Corpus (`config`) | `.pvm` `% of Raw` (`v0.1.0` → `v0.3.0`) | Page Table (`v2` → `v3`) | `Store locate(10)` p50 (`v0.1.0` → `v0.3.0`) | `search_pages()` p50 / p95 (`v2` → `v0.3.0`) |
+| :--- | :---: | :---: | :---: | :---: |
+| `hello-algo` (`SA/32`) | 49.9% → **45.7%** | 555.3 → **366.6 KiB (-34.0%)** | 591.1 → **254.3 µs (-57%)** | 754.5 / 2,034.7 → **456.6 / 784.6 µs (-39% / -61%)** |
+| `hello-algo` (`SA/64`) | 42.9% → **38.6%** | 555.3 → **366.6 KiB (-34.0%)** | 653.3 → **289.8 µs (-56%)** | 867.9 / 2,986.8 → **507.1 / 875.7 µs (-42% / -71%)** |
+| `new-api` (`SA/64`, 1 seg) | 45.5% → **41.8%** | 1.50 MiB → **966.3 KiB (-37.1%)** | 1,552.6 → **988.4 µs (-36%)** | 3,706.7 / 9,157.5 → **1,031.0 / 1,305.0 µs (-72% / -86%)** |
 
-*(With `--max-segment-mb 4 --no-dupes`, `new-api` builds in **723.0 ms / 38.80 MiB/s**, **8.9×** faster than `PVM v2`.)*
+*(Build time on `new-api`: `6,448.7 ms` in `v2` → `3,471.9 ms` single-seg / `723–814 ms` (`34–39 MiB/s`) with `--max-segment-mb 4 --no-dupes`.)*
 
 ## Tuning Guide
 

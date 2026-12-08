@@ -10,7 +10,7 @@
 [![CI](https://github.com/yichen11818/pagevm/actions/workflows/ci.yml/badge.svg)](https://github.com/yichen11818/pagevm/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/yichen11818/pagevm?color=34d399)](https://github.com/yichen11818/pagevm/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-34d399.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/Rust-Single%20Binary%20(~6.4%20MiB)-38bdf8.svg)](Cargo.toml)
+[![Rust](https://img.shields.io/badge/Rust-Single%20Binary%20(~6.6%20MiB)-38bdf8.svg)](Cargo.toml)
 [![MCP](https://img.shields.io/badge/MCP-17%20Native%20Tools-fbbf24.svg)](#drop-in-mcp-server)
 
 **English** | [简体中文](README_CN.md)
@@ -62,15 +62,15 @@ Traditional RAG tries to bolt external memory onto LLMs using three destructive 
 
 ## Measured Benchmarks
 
-All numbers below were measured directly with `pagevm bench` (`v0.2.0` Rust release binary `6.36 MiB`, `PVM1` v3, pure `std::thread::scope` parallel ingestion, single-threaded queries, zero LLM calls, zero embedding models) on real open-source repositories (Windows 11, AMD Ryzen 7 7800X3D):
+All numbers below were measured directly with `pagevm bench` (`v0.3.0` Rust release binary `6.64 MiB`, `PVM1` v3, `std::thread::scope` parallel ingestion, single-threaded queries, zero LLM calls, zero embedding models) on real open-source repositories (Windows 11, AMD Ryzen 7 7800X3D):
 
 | Real-World Corpus | Docs | Pages | Raw Size | `.pvm` Total (incl. Page Table) | FM-Index Core | Build Time | Cold Load | Lossless SHA-256 | `count()` p50 | `search_pages()` p50 | Linear Scan p50 | **Speedup** |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | ---: | ---: | ---: | ---: |
-| `pagevm` (self, `SA/32`) | 50 | 505 | 502.3 KiB | **304.1 KiB (60.5%)** | 282.1 KiB (56.2%) | **38 ms** (12.8 MiB/s) | 1.3 ms | 50 / 50 | **2.0 µs** | 277.0 µs | 150.1 µs | **75.0×** |
-| `hello-algo` (`SA/32`, default) | 3,276 | 9,140 | 8.44 MiB | **3.86 MiB (45.7%)** | 3.50 MiB (41.4%) | **1.05 s** (8.05 MiB/s) | 10.0 ms | 3,276 / 3,276 | **3.2 µs** | 605.9 µs | 2,472.8 µs | **772.8×** |
-| `hello-algo` (`SA/64`, `ISA/128`) | 3,276 | 9,140 | 8.44 MiB | **3.26 MiB (38.6%)** | **2.90 MiB (34.4%)** | **1.01 s** (8.33 MiB/s) | 10.2 ms | 3,276 / 3,276 | **3.0 µs** | 800.4 µs | 2,585.5 µs | **861.8×** |
-| `new-api` (`SA/64`, 1 seg) | 2,802 | 23,824 | 28.05 MiB | **11.72 MiB (41.8%)** | **10.78 MiB (38.4%)** | **3.47 s** (8.08 MiB/s) | 26.8 ms | **2,802 / 2,802** | **5.9 µs** | **1,436.0 µs** | 10,302.3 µs | **1,746.2×** |
-| `new-api` (`SA/64`, 8 seg*) | 2,802 | 23,824 | 28.05 MiB | **12.22 MiB (43.6%)** | 11.26 MiB (40.1%) | **0.89 s (31.6 MiB/s)** | **8.4 ms** | **2,802 / 2,802** | 41.2 µs | 1,518.6 µs | 9,991.2 µs | 242.5× |
+| `pagevm` (self, `SA/32`) | 54 | 557 | 582.6 KiB | **358.7 KiB (61.6%)** | 334.2 KiB (57.4%) | **46 ms** (12.5 MiB/s) | 1.4 ms | 54 / 54 | **2.2 µs** | **277.6 µs** | 181.7 µs | **82.6×** |
+| `hello-algo` (`SA/32`, default) | 3,276 | 9,140 | 8.44 MiB | **3.86 MiB (45.7%)** | 3.50 MiB (41.4%) | **1.09 s** (7.74 MiB/s) | 10.4 ms | 3,276 / 3,276 | **3.3 µs** | **456.6 µs** | 2,481.5 µs | **752.0×** |
+| `hello-algo` (`SA/64`, `ISA/128`) | 3,276 | 9,140 | 8.44 MiB | **3.26 MiB (38.6%)** | **2.90 MiB (34.4%)** | **1.14 s** (7.39 MiB/s) | 12.1 ms | 3,276 / 3,276 | **3.4 µs** | **507.1 µs** | 2,471.4 µs | **726.9×** |
+| `new-api` (`SA/64`, 1 seg) | 2,802 | 23,824 | 28.05 MiB | **11.72 MiB (41.8%)** | **10.78 MiB (38.4%)** | **3.67 s** (7.65 MiB/s) | 27.9 ms | **2,802 / 2,802** | **5.2 µs** | **1,031.0 µs** | 10,440.7 µs | **2,007.8×** |
+| `new-api` (`SA/64`, 8 seg*) | 2,802 | 23,824 | 28.05 MiB | **12.20 MiB (43.5%)** | 11.26 MiB (40.1%) | **0.81 s (34.5 MiB/s)** | **9.0 ms** | **2,802 / 2,802** | 47.9 µs | 1,454.0 µs | 10,586.8 µs | 221.0× |
 
 > *\*With `--max-segment-mb 4`, `SA-IS` shards across CPU cores (**0.89 s / 31.6 MiB/s**, or **0.72 s / 38.8 MiB/s** with `--no-dupes`) and cold-loads in **8.4 ms**; run `pagevm sleep` offline anytime to compact back to 1 segment for single-digit microsecond `count()`.*
 > Across a **57×** jump in corpus size (`502 KiB → 28.05 MiB`), full linear scan latency grew **69×** (`150 µs → 10,302 µs`), while single-segment FM-Index `count()` stayed in **single-digit microseconds (`2.0 µs → 5.9 µs`)**. Reproduce on any folder with `pagevm bench <path>`.
@@ -192,8 +192,8 @@ pagevm ask "Compare auth v1 and v2 token lifetime and cite exact error codes" --
 # Works with DeepSeek, Gemini OpenAI endpoint, vLLM, LM Studio, Ollama:
 # pagevm ask "..." --base-url http://localhost:11434/v1 --model qwen2.5:14b
 
-# 12. Launch the embedded dark-mode Web Inspector & REST API
-pagevm serve --port 7420
+# 12. Launch the embedded monochrome Web Inspector & REST API (optional `--watch` auto-reindexes on save)
+pagevm serve --port 7420 --watch .
 # Open http://127.0.0.1:7420
 ```
 
@@ -201,17 +201,17 @@ pagevm serve --port 7420
 
 ## Embedded Web Inspector (`pagevm serve`)
 
-Single-binary dark-mode workstation with zero Node/npm runtime — live stacked compression meter, highlighted structural page search (`/` shortcut), Page Table tree explorer, RLM console, LCP duplicate inspector, MemR³ working-memory RAM pager with `Evict GC`, and instant FM-Index verbatim quote verifier:
+Single-binary monochrome inspector (zero Node/npm runtime): `search` (`/` focus), `tree`, `eval`, `dupes`, `view`, `working memory` pager (`mount` / `evict` / `verify`), and session token-savings telemetry.
 
 <p align="center">
-  <img src="docs/assets/web-inspector.png" alt="PageVM Embedded Web Inspector UI showing highlighted search snippets, 55.9% self-index compression bar, VERIFIED FM-Index quote badge, and resident pages in working RAM" width="100%" />
+  <img src="docs/assets/web-inspector.png" alt="PageVM monochrome Web Inspector UI" width="100%" />
 </p>
 
 ---
 
 ## Drop-In MCP Server
 
-PageVM ships a **native JSON-RPC 2.0 MCP stdio server** exposing **17 virtual memory tools** (`vm_stat`, `vm_tree`, `vm_count`, `vm_locate`, `vm_search_pages`, `vm_regex`, `vm_page_in`, `vm_read_lines`, `vm_evict`, `vm_record_evidence`, `vm_verify_quote`, `vm_add_gap`, `vm_resolve_gap`, `vm_state`, `vm_links`, `vm_dupes`, `vm_next`).
+PageVM ships a **native JSON-RPC 2.0 MCP stdio server** exposing **17 virtual memory tools** (`vm_stat`, `vm_tree`, `vm_count`, `vm_locate`, `vm_search_pages`, `vm_regex`, `vm_page_in`, `vm_read_lines`, `vm_evict`, `vm_record_evidence`, `vm_verify_quote`, `vm_add_gap`, `vm_resolve_gap`, `vm_state`, `vm_links`, `vm_dupes`, `vm_next`). Pass `--watch <dir>` to auto-create the store and incrementally re-index edited files in the background.
 
 **Claude Desktop / Claude Code** (`examples/mcp_claude_desktop.json`):
 
@@ -220,7 +220,7 @@ PageVM ships a **native JSON-RPC 2.0 MCP stdio server** exposing **17 virtual me
   "mcpServers": {
     "pagevm": {
       "command": "pagevm",
-      "args": ["--store", "/path/to/your/repo/.pagevm", "mcp", "--budget", "16384"]
+      "args": ["--store", "/path/to/your/repo/.pagevm", "mcp", "--watch", "/path/to/your/repo", "--budget", "16384"]
     }
   }
 }
@@ -233,7 +233,7 @@ PageVM ships a **native JSON-RPC 2.0 MCP stdio server** exposing **17 virtual me
   "mcpServers": {
     "pagevm": {
       "command": "pagevm",
-      "args": ["--store", "${workspaceFolder}/.pagevm", "mcp", "--budget", "16384"]
+      "args": ["--store", "${workspaceFolder}/.pagevm", "mcp", "--watch", "${workspaceFolder}", "--budget", "16384"]
     }
   }
 }

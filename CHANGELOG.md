@@ -2,6 +2,23 @@
 
 All notable changes to **PageVM** are documented here.
 
+## [0.3.0] - 2026-12-08
+
+### Added
+- **Live `--watch <dir>` auto-reindexing for `pagevm mcp` and `pagevm serve`** (closes #3): zero-dependency polling watcher (`src/server/watcher.rs`) computing fast `(size, mtime)` fingerprints outside the store lock and appending lightweight delta `.pvm` segments (plus pruning deleted files) only on real changes. Auto-creates the `.pagevm` store when `--watch` is supplied so MCP servers can run against a fresh repo with zero prior `pagevm index` step. Configurable via `--watch-interval-ms` (default `2000`, min `250`). MCP watcher logs write strictly to `stderr`.
+- **Honest per-session token-savings telemetry** (closes #3): tracks `touched_doc_tokens`, `unique_pages_mounted`, `doc_tokens_avoided` (per-document mounted pages clamped to full-doc tokens so nested parent+child mounts never inflate savings), and `tokens_reclaimed_by_gc` across `SessionSnapshot`, `vm_stat`, `vm_state`, `render_prompt_state()`, and the Web Inspector `RAM` cell.
+- **One-line verified installers**: `scripts/install.sh` (macOS arm64/x86_64 & Linux x86_64, enforced LF via `.gitattributes`) and `scripts/install.ps1` (Windows x86_64) resolving the latest GitHub Release without API rate limits and verifying `SHA256SUMS.txt`.
+- **Reproducible head-to-head benchmark script**: `scripts/bench_compare.py` comparing PageVM `.pvm` against SQLite FTS5 (`unicode61` & `trigram`) and `ripgrep` over identical `.gitignore`-filtered corpora (disk footprint, build speed, warm/CLI latency, whole-token / mid-word substring / unsegmented CJK recall).
+
+### Performance
+- **Bidirectional sparse `line_anchors` scanning** (`src/mmu/store.rs`, zero `.pvm` format change — remains `PVM1` v3): `build_hit_location()` picks whichever is closer between the preceding anchor and immediately following 16-line anchor, halving average and worst-case BWT extraction bytes for exact `(line, col)` resolution. Cuts `Store locate(10)` p50 by **14–18%** (`new-api` drops below 1 ms: **`988.4 µs`**; `hello-algo SA/32`: **`254.3 µs`**).
+- **Single-extract `search_pages()`**: eliminated redundant secondary BWT line extraction per top hit and tightened single-term strided sample caps (`(limit * 6).clamp(28, 96)`, `ctx_bytes = 64`). Cuts `search_pages()` p50 / p95 on `hello-algo SA/32` to **`456.6 / 784.6 µs`** (-25% / -32%), `hello-algo SA/64` to **`507.1 / 875.7 µs`** (-37% / -34%), and `new-api SA/64` (28.05 MiB) to **`1,031.0 / 1,305.0 µs`** (-28% / -46%, **7.0× faster p95** than `PVM1` v2).
+
+### Changed
+- **Monochrome technical Web Inspector UI (`src/web/index.html`)**: removed blue-cyan glows, rounded card nesting, pill clutter, and marketing copy in favor of a flat `#0a0a0a` neutral dark palette, `1px` hairline dividers, single-row telemetry bar with compact `wt / sa / isa` breakdown, `tabular-nums` alignment, thin dark scrollbars, `Ctrl/Cmd+Enter` RLM execution, non-blocking header status bar (replacing `alert()`), and `data-a` attribute handlers.
+- Added GitHub Issue/PR templates, terminal demo GIF, updated Web UI screenshot, and OpenGraph social preview card.
+- `.pvm` format stays **`PVM1` v3** — 100% compatible with `v0.2.0` stores (no re-index required when upgrading from `v0.2.0`).
+
 ## [0.2.0] - 2026-12-08
 
 ### Performance
