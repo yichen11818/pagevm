@@ -711,11 +711,10 @@ impl CompactBitVec {
             return pos;
         }
 
-        let sbs = self.superblocks.as_slice();
-        let payload = self.payload.as_slice();
-
         #[cfg(target_arch = "x86_64")]
         {
+            let sbs = self.superblocks.as_slice();
+            let payload = self.payload.as_slice();
             match simd_x86::mode() {
                 simd_x86::MODE_AVX2 => {
                     // SAFETY: feature verified; `pos < total_bits` guarantees `sb_idx < sbs.len()`;
