@@ -1,0 +1,751 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>pagevm — Virtual Memory for LLMs</title>
+<meta name="description" content="Zero-chunk, zero-vector LLM knowledge engine in pure Rust. Compressed FM-Index self-index (~39% of raw size), demand-paged mmap page tables (1.8–2.8 ms), 0% broken code fences, verbatim quote proofs, 17 native MCP tools." />
+<meta property="og:title" content="PageVM — Virtual Memory for LLMs" />
+<meta property="og:description" content="Zero-chunk, zero-vector Rust FM-Index engine + native MCP server. Index smaller than raw text (~39%), microsecond O(|pattern|) exact search, 0% severed code fences." />
+<meta property="og:type" content="website" />
+<meta property="og:url" content="https://yichen11818.github.io/pagevm/" />
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%230a0a0a'/%3E%3Crect x='3' y='3' width='26' height='26' fill='none' stroke='%23e5e5e5' stroke-width='2'/%3E%3Ctext x='16' y='21' text-anchor='middle' font-family='monospace' font-size='13' font-weight='700' fill='%23e5e5e5'%3EPV%3C/text%3E%3C/svg%3E" />
+<style>
+  :root {
+    --bg: #0a0a0a;
+    --s1: #101010;
+    --s2: #151515;
+    --s3: #1c1c1c;
+    --bd: #242424;
+    --bd2: #383838;
+    --fg: #e5e5e5;
+    --fg2: #a8a8a8;
+    --dim: #737373;
+    --ok: #22c55e;
+    --warn: #eab308;
+    --err: #ef4444;
+    --mono: ui-monospace, "Cascadia Mono", SFMono-Regular, Menlo, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
+    --max: 1080px;
+  }
+  * { box-sizing: border-box; }
+  html { background: var(--bg); color: var(--fg); scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--fg);
+    font-family: var(--sans);
+    font-size: 14px;
+    line-height: 1.55;
+    font-variant-numeric: tabular-nums;
+    -webkit-font-smoothing: antialiased;
+  }
+  a { color: var(--fg); text-decoration: none; border-bottom: 1px solid var(--bd2); }
+  a:hover { border-bottom-color: var(--fg); }
+  code, pre { font-family: var(--mono); }
+  .mono { font-family: var(--mono); }
+  .dim { color: var(--dim); }
+  .fg2 { color: var(--fg2); }
+  .ok { color: var(--ok); }
+  .err { color: var(--err); }
+
+  /* Top nav */
+  header {
+    position: sticky; top: 0; z-index: 20;
+    background: var(--s1);
+    border-bottom: 1px solid var(--bd);
+  }
+  .nav {
+    max-width: var(--max); margin: 0 auto;
+    height: 44px; padding: 0 20px;
+    display: flex; align-items: center; justify-content: space-between; gap: 16px;
+  }
+  .brand {
+    display: flex; align-items: baseline; gap: 10px;
+    font-family: var(--mono); font-size: 13px; font-weight: 600;
+    border-bottom: none;
+  }
+  .brand span { color: var(--dim); font-weight: 400; font-size: 11px; }
+  .nav-links {
+    display: flex; align-items: center; gap: 18px;
+    font-family: var(--mono); font-size: 11px;
+  }
+  .nav-links a { color: var(--fg2); border-bottom: none; }
+  .nav-links a:hover { color: var(--fg); }
+  .nav-cta {
+    padding: 4px 10px; border: 1px solid var(--bd2) !important;
+    background: var(--fg); color: var(--bg) !important; font-weight: 600;
+    border-radius: 2px;
+  }
+  .nav-cta:hover { opacity: 0.88; }
+
+  /* Container & sections */
+  main { max-width: var(--max); margin: 0 auto; border-left: 1px solid var(--bd); border-right: 1px solid var(--bd); }
+  section { border-bottom: 1px solid var(--bd); }
+  .pad { padding: 36px 28px; }
+  .sec-bar {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 8px 28px; background: var(--s1); border-bottom: 1px solid var(--bd);
+    font-family: var(--mono); font-size: 11px; color: var(--dim);
+    text-transform: uppercase; letter-spacing: 0.06em;
+  }
+  .sec-bar strong { color: var(--fg2); font-weight: 600; }
+
+  /* Hero */
+  .hero { padding: 52px 28px 40px; }
+  .kicker {
+    font-family: var(--mono); font-size: 11px; color: var(--dim);
+    letter-spacing: 0.06em; text-transform: uppercase; margin-bottom: 14px;
+    display: flex; flex-wrap: wrap; gap: 12px;
+  }
+  .kicker span { color: var(--fg2); }
+  h1 {
+    margin: 0 0 14px;
+    font-size: clamp(28px, 4.4vw, 44px);
+    font-weight: 600;
+    letter-spacing: -0.025em;
+    line-height: 1.12;
+    max-width: 820px;
+  }
+  .lead {
+    margin: 0 0 28px;
+    font-size: 15px; color: var(--fg2);
+    max-width: 720px; line-height: 1.6;
+  }
+  .lead code {
+    font-size: 13px; color: var(--fg);
+    background: var(--s2); border: 1px solid var(--bd);
+    padding: 1px 5px; border-radius: 2px;
+  }
+
+  /* Telemetry strip */
+  .telemetry {
+    display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+    border-top: 1px solid var(--bd); border-bottom: 1px solid var(--bd);
+    background: var(--s1);
+  }
+  .metric {
+    padding: 16px 20px; border-right: 1px solid var(--bd);
+    display: flex; flex-direction: column; gap: 3px;
+  }
+  .metric:last-child { border-right: none; }
+  .m-k {
+    font-family: var(--mono); font-size: 10px; color: var(--dim);
+    text-transform: uppercase; letter-spacing: 0.06em;
+  }
+  .m-v { font-family: var(--mono); font-size: 22px; font-weight: 600; letter-spacing: -0.02em; }
+  .m-sub { font-family: var(--mono); font-size: 11px; color: var(--fg2); }
+
+  /* Command tabs */
+  .cmd-grid { display: grid; grid-template-columns: 1fr 1fr; }
+  .cmd-box { border-right: 1px solid var(--bd); display: flex; flex-direction: column; }
+  .cmd-box:last-child { border-right: none; }
+  .tabs {
+    display: flex; flex-wrap: wrap; align-items: stretch;
+    background: var(--s1); border-bottom: 1px solid var(--bd);
+    padding: 0 12px; gap: 2px;
+  }
+  .tab {
+    background: transparent; border: none; border-bottom: 2px solid transparent;
+    color: var(--dim); padding: 9px 10px; cursor: pointer;
+    font-family: var(--mono); font-size: 11px;
+  }
+  .tab:hover { color: var(--fg2); }
+  .tab.active { color: var(--fg); border-bottom-color: var(--fg); }
+  .code-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 14px 18px; background: var(--bg); flex: 1;
+  }
+  .code-row pre {
+    margin: 0; font-size: 12px; color: var(--fg);
+    overflow-x: auto; white-space: pre; line-height: 1.5;
+  }
+  .copy-btn {
+    flex-shrink: 0; font-family: var(--mono); font-size: 11px;
+    background: transparent; color: var(--fg2);
+    border: 1px solid var(--bd); border-radius: 2px;
+    padding: 4px 10px; cursor: pointer;
+  }
+  .copy-btn:hover { color: var(--fg); border-color: var(--bd2); background: var(--s2); }
+  .copy-btn.copied { color: var(--ok); border-color: var(--ok); }
+  .cmd-note {
+    padding: 7px 18px; border-top: 1px solid var(--bd); background: var(--s1);
+    font-family: var(--mono); font-size: 11px; color: var(--dim);
+  }
+
+  /* Architecture pipeline */
+  .pipe {
+    display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+    background: var(--bg);
+  }
+  .stage {
+    padding: 20px 22px; border-right: 1px solid var(--bd);
+    display: flex; flex-direction: column; gap: 6px;
+  }
+  .stage:last-child { border-right: none; }
+  .stage-num { font-family: var(--mono); font-size: 10px; color: var(--dim); letter-spacing: 0.08em; }
+  .stage h3 { margin: 0; font-family: var(--mono); font-size: 13px; font-weight: 600; }
+  .stage p { margin: 0; font-size: 12.5px; color: var(--fg2); line-height: 1.5; }
+  .stage .tag {
+    margin-top: auto; padding-top: 8px;
+    font-family: var(--mono); font-size: 11px; color: var(--dim);
+  }
+
+  /* Charts */
+  .chart-grid { display: grid; grid-template-columns: 1fr 1fr; }
+  .chart-cell {
+    padding: 24px 28px; border-right: 1px solid var(--bd); border-bottom: 1px solid var(--bd);
+  }
+  .chart-cell:nth-child(2n) { border-right: none; }
+  .chart-cell:nth-last-child(-n+2) { border-bottom: none; }
+  .chart-title {
+    display: flex; justify-content: space-between; align-items: baseline; gap: 8px;
+    margin-bottom: 14px;
+  }
+  .chart-title h3 { margin: 0; font-family: var(--mono); font-size: 12px; font-weight: 600; }
+  .chart-title span { font-family: var(--mono); font-size: 11px; color: var(--dim); }
+  .bars { display: flex; flex-direction: column; gap: 10px; }
+  .bar-row { display: flex; flex-direction: column; gap: 4px; }
+  .bar-meta {
+    display: flex; justify-content: space-between; gap: 10px;
+    font-family: var(--mono); font-size: 11px;
+  }
+  .bar-label { color: var(--fg2); }
+  .bar-label.best { color: var(--fg); font-weight: 600; }
+  .bar-val { color: var(--fg2); white-space: nowrap; }
+  .bar-val.best { color: var(--ok); font-weight: 600; }
+  .track { height: 7px; background: var(--s3); width: 100%; overflow: hidden; }
+  .fill { height: 100%; background: #4a4a4a; }
+  .fill.best { background: var(--fg); }
+  .fill.ok { background: var(--ok); }
+  .fill.warn { background: #737373; }
+  .fill.bad { background: var(--err); }
+  .chart-foot {
+    margin-top: 12px; font-family: var(--mono); font-size: 11px; color: var(--dim);
+  }
+
+  /* Tables */
+  .tbl-wrap { overflow-x: auto; }
+  table {
+    width: 100%; border-collapse: collapse;
+    font-family: var(--mono); font-size: 12px;
+  }
+  th, td {
+    padding: 9px 14px; border-bottom: 1px solid var(--bd);
+    text-align: left; white-space: nowrap;
+  }
+  th {
+    background: var(--s1); color: var(--dim); font-size: 10.5px;
+    font-weight: 500; text-transform: uppercase; letter-spacing: 0.05em;
+  }
+  tbody tr:last-child td { border-bottom: none; }
+  tbody tr:hover { background: var(--s1); }
+  td.num, th.num { text-align: right; }
+  td.wrap { white-space: normal; font-family: var(--sans); font-size: 13px; color: var(--fg2); }
+  tr.hl td { color: var(--fg); font-weight: 600; background: #0e0e0e; }
+
+  /* Two-column trade-offs / tools */
+  .two-col { display: grid; grid-template-columns: 1fr 1fr; }
+  .col-box { padding: 22px 28px; border-right: 1px solid var(--bd); }
+  .col-box:last-child { border-right: none; }
+  .col-box h3 {
+    margin: 0 0 8px; font-family: var(--mono); font-size: 12px; font-weight: 600;
+  }
+  .col-box p { margin: 0; font-size: 13px; color: var(--fg2); line-height: 1.55; }
+  .two-col-4 .col-box { border-bottom: 1px solid var(--bd); }
+  .two-col-4 .col-box:nth-child(2n) { border-right: none; }
+  .two-col-4 .col-box:nth-last-child(-n+2) { border-bottom: none; }
+
+  /* Footer */
+  footer {
+    max-width: var(--max); margin: 0 auto;
+    padding: 18px 20px;
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
+    font-family: var(--mono); font-size: 11px; color: var(--dim);
+  }
+  footer a { color: var(--fg2); border-bottom: none; }
+  footer a:hover { color: var(--fg); }
+  .ft-links { display: flex; flex-wrap: wrap; gap: 16px; }
+
+  /* Responsive */
+  @media (max-width: 820px) {
+    .telemetry, .pipe { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .metric:nth-child(2n), .stage:nth-child(2n) { border-right: none; }
+    .metric:nth-child(-n+2), .stage:nth-child(-n+2) { border-bottom: 1px solid var(--bd); }
+    .cmd-grid, .chart-grid, .two-col { grid-template-columns: 1fr; }
+    .cmd-box, .chart-cell, .col-box { border-right: none; border-bottom: 1px solid var(--bd); }
+    .cmd-box:last-child, .chart-cell:last-child, .col-box:last-child { border-bottom: none; }
+    .nav-links a.hide-sm { display: none; }
+    .hero, .pad { padding: 28px 18px; }
+    .sec-bar { padding: 8px 18px; }
+    main { border-left: none; border-right: none; }
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <nav class="nav">
+    <a class="brand" href="#">pagevm <span>v0.6.0 · MIT</span></a>
+    <div class="nav-links">
+      <a href="#benchmarks" class="hide-sm">Benchmarks</a>
+      <a href="#integrity" class="hide-sm">Eval</a>
+      <a href="#architecture" class="hide-sm">Architecture</a>
+      <a href="#papers" class="hide-sm">Papers</a>
+      <a href="https://github.com/yichen11818/pagevm/blob/main/README_CN.md">中文</a>
+      <a href="https://github.com/yichen11818/pagevm/releases">Releases</a>
+      <a class="nav-cta" href="https://github.com/yichen11818/pagevm">GitHub</a>
+    </div>
+  </nav>
+</header>
+
+<main>
+  <!-- Hero -->
+  <section>
+    <div class="hero">
+      <div class="kicker">
+        <span>RUST SINGLE BINARY (~7.5 MiB)</span>
+        <span>·</span>
+        <span>ZERO CHUNKING</span>
+        <span>·</span>
+        <span>ZERO EMBEDDINGS</span>
+        <span>·</span>
+        <span>17 MCP TOOLS</span>
+      </div>
+      <h1>Virtual memory for LLMs, smaller than your raw text.</h1>
+      <p class="lead">
+        Stop slicing documents into 512-token chunks and bloated vector databases.
+        <code>pagevm</code> compiles repos and docs into a lossless <code>.pvm</code> FM-Index self-index
+        (<code>38.6–41.8%</code> of raw size), maps intact structural pages via demand-paged <code>mmap</code>,
+        verifies verbatim quotes, and manages context budgets with MemR³ eviction.
+      </p>
+    </div>
+
+    <div class="telemetry">
+      <div class="metric">
+        <span class="m-k">Index Footprint</span>
+        <span class="m-v">38.6%</span>
+        <span class="m-sub">3.26 MiB / 8.44 MiB raw</span>
+      </div>
+      <div class="metric">
+        <span class="m-k">Exact count() p50</span>
+        <span class="m-v">3.2 µs</span>
+        <span class="m-sub">O(|pattern|) · CJK + mid-word</span>
+      </div>
+      <div class="metric">
+        <span class="m-k">Full mmap Open</span>
+        <span class="m-v">1.84 ms</span>
+        <span class="m-sub">2.76 ms on 28.05 MiB (v5)</span>
+      </div>
+      <div class="metric">
+        <span class="m-k">Severed Code Fences</span>
+        <span class="m-v ok">0 / 30</span>
+        <span class="m-sub">vs 85% on 512-tok FTS5</span>
+      </div>
+    </div>
+  </section>
+
+  <!-- Install & MCP Setup -->
+  <section id="install">
+    <div class="sec-bar">
+      <strong>Quickstart</strong>
+      <span>SHA-256 verified binary · Zero API keys required</span>
+    </div>
+    <div class="cmd-grid">
+      <div class="cmd-box">
+        <div class="tabs" data-group="install">
+          <button class="tab active" data-cmd="curl -fsSL https://raw.githubusercontent.com/yichen11818/pagevm/main/scripts/install.sh | sh" data-note="macOS (Apple Silicon / Intel) & Linux (x86_64)">macOS / Linux</button>
+          <button class="tab" data-cmd="irm https://raw.githubusercontent.com/yichen11818/pagevm/main/scripts/install.ps1 | iex" data-note="Windows (x86_64 PowerShell)">Windows</button>
+          <button class="tab" data-cmd="docker build -t pagevm https://github.com/yichen11818/pagevm.git
+docker run -i --rm -v &quot;$PWD:/data:ro&quot; -v pagevm-store:/store pagevm" data-note="Non-root Debian bookworm-slim container · stdio MCP">Docker</button>
+          <button class="tab" data-cmd="cargo install --git https://github.com/yichen11818/pagevm" data-note="Build from source (Rust 1.78+)">Source</button>
+        </div>
+        <div class="code-row">
+          <pre id="install-code">curl -fsSL https://raw.githubusercontent.com/yichen11818/pagevm/main/scripts/install.sh | sh</pre>
+          <button class="copy-btn" data-copy="install-code">Copy</button>
+        </div>
+        <div class="cmd-note" id="install-note">macOS (Apple Silicon / Intel) &amp; Linux (x86_64)</div>
+      </div>
+
+      <div class="cmd-box">
+        <div class="tabs" data-group="setup">
+          <button class="tab active" data-cmd="pagevm setup claude-code" data-note="Safe JSON merge into .mcp.json with .bak backup (--dry-run supported)">Claude Code</button>
+          <button class="tab" data-cmd="pagevm setup cursor" data-note="Writes .cursor/mcp.json with --mmap and live --watch">Cursor</button>
+          <button class="tab" data-cmd="pagevm setup vscode" data-note="Writes .vscode/mcp.json using servers + stdio schema">VS Code</button>
+          <button class="tab" data-cmd="pagevm setup claude-desktop" data-note="Merges into Claude Desktop user config">Desktop</button>
+          <button class="tab" data-cmd="pagevm setup windsurf" data-note="Merges into ~/.codeium/windsurf/mcp_config.json">Windsurf</button>
+          <button class="tab" data-cmd="pagevm setup antigravity" data-note="Merges into ~/.gemini/antigravity/mcp_config.json">Antigravity</button>
+        </div>
+        <div class="code-row">
+          <pre id="setup-code">pagevm setup claude-code</pre>
+          <button class="copy-btn" data-copy="setup-code">Copy</button>
+        </div>
+        <div class="cmd-note" id="setup-note">Safe JSON merge into .mcp.json with .bak backup (--dry-run supported)</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Architecture -->
+  <section id="architecture">
+    <div class="sec-bar">
+      <strong>System Model</strong>
+      <span>OS Virtual Memory mapped to LLM context</span>
+    </div>
+    <div class="pipe">
+      <div class="stage">
+        <span class="stage-num">01 / DISK SWAP</span>
+        <h3>Compressed FM-Index</h3>
+        <p>Linear-time SA-IS + BWT + Huffman Wavelet Tree with runtime AVX2 / NEON popcount and bit-packed sampled SA/ISA. No raw text copy stored; 100% lossless byte reconstruction.</p>
+        <span class="tag">PVM1 v5 · SHA-256 export</span>
+      </div>
+      <div class="stage">
+        <span class="stage-num">02 / MMU</span>
+        <h3>Lazy Page Table</h3>
+        <p>Native heading, fence-safe Markdown, code symbol (Rust/Py/TS/Go/Java/C/C++/C#), JSON, SQL, and optional pure-Rust <code>.docx</code> parsers. 64-doc deflate blocks inflate on demand.</p>
+        <span class="tag">0 LLM ingest calls</span>
+      </div>
+      <div class="stage">
+        <span class="stage-num">03 / RAM PAGER</span>
+        <h3>MemR³ Context GC</h3>
+        <p>Mount intact sections (<code>doc#p4</code>) under a strict token budget with <code>pin</code> and LRU eviction. Replace digested pages with 1-line masked stubs while keeping verified evidence.</p>
+        <span class="tag">Evidence-Gap state machine</span>
+      </div>
+      <div class="stage">
+        <span class="stage-num">04 / INTERFACES</span>
+        <h3>MCP · CLI · Python · Web</h3>
+        <p>17 annotated JSON-RPC 2.0 MCP tools over stdio, live <code>--watch</code> delta segments, zero-dep Python RLM SDK, sandboxed <code>eval</code> DSL, and embedded Web Inspector.</p>
+        <span class="tag">pagevm doctor / serve / sleep</span>
+      </div>
+    </div>
+  </section>
+
+  <!-- Visual Benchmark Charts -->
+  <section id="benchmarks">
+    <div class="sec-bar">
+      <strong>Measured Benchmarks</strong>
+      <span>Windows 11 · Ryzen 7 7800X3D · SA/64 ISA/128 · single-threaded query</span>
+    </div>
+    <div class="chart-grid">
+      <div class="chart-cell">
+        <div class="chart-title">
+          <h3>Disk Footprint (% of Raw Corpus)</h3>
+          <span>hello-algo · 8.44 MiB · lower is better</span>
+        </div>
+        <div class="bars">
+          <div class="bar-row">
+            <div class="bar-meta"><span class="bar-label best">PageVM .pvm (v4, self-index)</span><span class="bar-val best">3.26 MiB · 38.6%</span></div>
+            <div class="track"><div class="fill ok" style="width: 7.5%"></div></div>
+          </div>
+          <div class="bar-row">
+            <div class="bar-meta"><span class="bar-label best">PageVM .pvm (v5, lazy meta)</span><span class="bar-val best">3.31 MiB · 39.2%</span></div>
+            <div class="track"><div class="fill best" style="width: 7.6%"></div></div>
+          </div>
+          <div class="bar-row">
+            <div class="bar-meta"><span class="bar-label">Raw text (ripgrep)</span><span class="bar-val">8.44 MiB · 100.0%</span></div>
+            <div class="track"><div class="fill warn" style="width: 19.4%"></div></div>
+          </div>
+          <div class="bar-row">
+            <div class="bar-meta"><span class="bar-label">SQLite FTS5 unicode61</span><span class="bar-val">16.15 MiB · 191.3%</span></div>
+            <div class="track"><div class="fill" style="width: 37.2%"></div></div>
+          </div>
+          <div class="bar-row">
+            <div class="bar-meta"><span class="bar-label">SQLite FTS5 trigram</span><span class="bar-val">35.14 MiB · 416.3%</span></div>
+            <div class="track"><div class="fill" style="width: 81.0%"></div></div>
+          </div>
+          <div class="bar-row">
+            <div class="bar-meta"><span class="bar-label">FTS5 trigram (512-tok chunks)</span><span class="bar-val">43.39 MiB · 514.0%</span></div>
+            <div class="track"><div class="fill" style="width: 100%"></div></div>
+          </div>
+        </div>
+        <div class="chart-foot">Reproduce: <code>python scripts/bench_compare.py &lt;dir&gt;</code> · <code>new-api</code> FTS5 trigram chunked reaches 158.30 MiB (564.2%) vs 11.72 MiB (41.8%).</div>
+      </div>
+
+      <div class="chart-cell">
+        <div class="chart-title">
+          <h3>Warm Exact Query p50 Latency</h3>
+          <span>60 queries (whole + mid-word + CJK) · lower is better</span>
+        </div>
+        <div class="bars">
+          <div class="bar-row">
+            <div class="bar-meta"><span class="bar-label best">PageVM count() · hello-algo</span><span class="bar-val best">3.4 µs (70× faster)</span></div>
+            <div class="track"><div class="fill ok" style="width: 0.9%"></div></div>
+          </div>
+          <div class="bar-row">
+            <div class="bar-meta"><span class="bar-label">FTS5 unicode61 · hello-algo</span><span class="bar-val">171.8 µs (1/20 CJK)</span></div>
+            <div class="track"><div class="fill" style="width: 25.4%"></div></div>
+          </div>
+          <div class="bar-row">
+            <div class="bar-meta"><span class="bar-label">FTS5 trigram · hello-algo</span><span class="bar-val">240.1 µs</span></div>
+            <div class="track"><div class="fill" style="width: 35.5%"></div></div>
+          </div>
+          <div class="bar-row">
+            <div class="bar-meta"><span class="bar-label best">PageVM count() · new-api (28 MiB)</span><span class="bar-val best">5.5 µs (123× faster)</span></div>
+            <div class="track"><div class="fill ok" style="width: 1.2%"></div></div>
+          </div>
+          <div class="bar-row">
+            <div class="bar-meta"><span class="bar-label">FTS5 unicode61 · new-api</span><span class="bar-val">206.8 µs (0/20 mid)</span></div>
+            <div class="track"><div class="fill" style="width: 30.6%"></div></div>
+          </div>
+          <div class="bar-row">
+            <div class="bar-meta"><span class="bar-label">FTS5 trigram · new-api</span><span class="bar-val">675.7 µs</span></div>
+            <div class="track"><div class="fill" style="width: 100%"></div></div>
+          </div>
+        </div>
+        <div class="chart-foot">SQLite 3.50.4 · PageVM returns 20/20 whole, 20/20 mid-word, and 20/20 unsegmented 3-char CJK on both corpora.</div>
+      </div>
+
+      <div class="chart-cell">
+        <div class="chart-title">
+          <h3>Store Cold Open — PVM1 v5 Lazy mmap</h3>
+          <span>new-api · 2,802 docs · 28.05 MiB · lower is better</span>
+        </div>
+        <div class="bars">
+          <div class="bar-row">
+            <div class="bar-meta"><span class="bar-label best">FM-only open (count)</span><span class="bar-val best">0.77 ms</span></div>
+            <div class="track"><div class="fill ok" style="width: 2.8%"></div></div>
+          </div>
+          <div class="bar-row">
+            <div class="bar-meta"><span class="bar-label best">v0.6.0 full --mmap (PMV2 lazy)</span><span class="bar-val best">2.76 ms (10.0×)</span></div>
+            <div class="track"><div class="fill ok" style="width: 10.0%"></div></div>
+          </div>
+          <div class="bar-row">
+            <div class="bar-meta"><span class="bar-label">v0.6.0 --mmap --verify (+CRC32)</span><span class="bar-val">5.47 ms</span></div>
+            <div class="track"><div class="fill best" style="width: 19.8%"></div></div>
+          </div>
+          <div class="bar-row">
+            <div class="bar-meta"><span class="bar-label">v0.4.0 full --mmap (eager meta)</span><span class="bar-val">19.42 ms</span></div>
+            <div class="track"><div class="fill" style="width: 70.3%"></div></div>
+          </div>
+          <div class="bar-row">
+            <div class="bar-meta"><span class="bar-label">Standard heap read + inflate</span><span class="bar-val">27.61 ms</span></div>
+            <div class="track"><div class="fill" style="width: 100%"></div></div>
+          </div>
+        </div>
+        <div class="chart-foot">64-doc independently deflated metadata blocks behind lock-free <code>OnceLock</code> (+51.4 KiB overhead on 28 MiB).</div>
+      </div>
+
+      <div class="chart-cell" id="integrity">
+        <div class="chart-title">
+          <h3>Severed ``` Code Fence Rate</h3>
+          <span>hello-algo · 30 real MCP queries · lower is better</span>
+        </div>
+        <div class="bars">
+          <div class="bar-row">
+            <div class="bar-meta"><span class="bar-label best">PageVM intact pages (MCP)</span><span class="bar-val best">0 / 30 · 0%</span></div>
+            <div class="track"><div class="fill ok" style="width: 0%"></div></div>
+          </div>
+          <div class="bar-row">
+            <div class="bar-meta"><span class="bar-label">FTS5 trigram (128-tok, 64B ovlp)</span><span class="bar-val">7 / 19 · 37% (11% intact)</span></div>
+            <div class="track"><div class="fill warn" style="width: 37%"></div></div>
+          </div>
+          <div class="bar-row">
+            <div class="bar-meta"><span class="bar-label">FTS5 unicode61 (512-tok, 256B ovlp)</span><span class="bar-val err">23 / 27 · 85%</span></div>
+            <div class="track"><div class="fill bad" style="width: 85%"></div></div>
+          </div>
+          <div class="bar-row">
+            <div class="bar-meta"><span class="bar-label">FTS5 trigram (512-tok, 256B ovlp)</span><span class="bar-val err">22 / 26 · 85%</span></div>
+            <div class="track"><div class="fill bad" style="width: 85%"></div></div>
+          </div>
+        </div>
+        <div class="chart-foot"><code>vm_verify_quote</code>: <b>30/30</b> real quotes verified, <b>0/30</b> false positives on mutated quotes (both repos). Reproduce: <code>scripts/bench_rag_eval.py</code>.</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Detailed Eval Table -->
+  <section>
+    <div class="sec-bar">
+      <strong>Structural Integrity &amp; Recall Eval</strong>
+      <span>Zero API keys · driven over real <code>pagevm --mmap mcp</code> stdio</span>
+    </div>
+    <div class="tbl-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Corpus</th>
+            <th>Engine / Chunking</th>
+            <th class="num">Disk (% Raw)</th>
+            <th class="num">Sym / Mid / CJK@5</th>
+            <th class="num">Full Block Intact</th>
+            <th class="num">Severed Fence</th>
+            <th class="num">Broken Chunks in DB</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr class="hl">
+            <td>hello-algo (8.44 MiB)</td>
+            <td>PageVM intact pages</td>
+            <td class="num">3.26 MiB (38.6%)</td>
+            <td class="num">100% / 100% / 100%</td>
+            <td class="num">26/30 (87%)</td>
+            <td class="num ok">0/30 (0%)</td>
+            <td class="num">0</td>
+          </tr>
+          <tr>
+            <td>hello-algo (8.44 MiB)</td>
+            <td>FTS5 unicode61 (512-tok)</td>
+            <td class="num">20.46 MiB (242.4%)</td>
+            <td class="num">97% / 7% / 23%</td>
+            <td class="num">20/27 (74%)</td>
+            <td class="num err">23/27 (85%)</td>
+            <td class="num">205 / 5,482</td>
+          </tr>
+          <tr>
+            <td>hello-algo (8.44 MiB)</td>
+            <td>FTS5 trigram (512-tok)</td>
+            <td class="num">43.39 MiB (514.0%)</td>
+            <td class="num">100% / 100% / 100%</td>
+            <td class="num">18/26 (69%)</td>
+            <td class="num err">22/26 (85%)</td>
+            <td class="num">205 / 5,482</td>
+          </tr>
+          <tr>
+            <td>hello-algo (8.44 MiB)</td>
+            <td>FTS5 trigram (128-tok)</td>
+            <td class="num">46.30 MiB (548.5%)</td>
+            <td class="num">100% / 100% / 100%</td>
+            <td class="num">2/19 (11%)</td>
+            <td class="num">7/19 (37%)</td>
+            <td class="num">397 / 18,144</td>
+          </tr>
+          <tr class="hl">
+            <td>new-api (28.05 MiB)</td>
+            <td>PageVM intact pages</td>
+            <td class="num">11.72 MiB (41.8%)</td>
+            <td class="num">100% / 100% / 100%</td>
+            <td class="num">6/6 (100%)</td>
+            <td class="num ok">0/6 (0%)</td>
+            <td class="num">0</td>
+          </tr>
+          <tr>
+            <td>new-api (28.05 MiB)</td>
+            <td>FTS5 trigram (512-tok)</td>
+            <td class="num">158.30 MiB (564.2%)</td>
+            <td class="num">100% / 100% / 100%</td>
+            <td class="num">5/7 (71%)</td>
+            <td class="num">1/7 (14%)</td>
+            <td class="num">31 / 16,897</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- Honest Trade-offs -->
+  <section id="tradeoffs">
+    <div class="sec-bar">
+      <strong>Honest Trade-Offs</strong>
+      <span>Where PageVM is not magic</span>
+    </div>
+    <div class="two-col two-col-4">
+      <div class="col-box">
+        <h3>Larger per-hit mounts</h3>
+        <p>Keeping sections and code blocks intact averages <code>1,480–2,085</code> tokens per mounted page versus <code>155–672</code> for fixed chunks. Use <code>vm_evict</code> (MemR³ GC) after recording quotes — reclaimed <code>30,969</code> / <code>8,683</code> tokens in eval.</p>
+      </div>
+      <div class="col-box">
+        <h3>Pure paraphrase queries</h3>
+        <p>Searching <code>"automobile"</code> will not directly match a file containing only <code>"car"</code> in a single lexical call. Pair PageVM with an agent loop (MCP or <code>pagevm ask</code>) that navigates <code>vm_tree</code> and tries alternate terms.</p>
+      </div>
+      <div class="col-box">
+        <h3>Tiny corpora (&lt; 50 KiB)</h3>
+        <p>Fixed Huffman Wavelet Tree and <code>C[]</code> headers (~10 KiB) outweigh compression on a handful of short notes. Sub-raw sizing (~39–46%) kicks in at hundreds of KiB / MiB.</p>
+      </div>
+      <div class="col-box">
+        <h3>Single-node &amp; scanned PDFs</h3>
+        <p>Each <code>.pvm</code> segment uses <code>u32</code> offsets (up to ~2 GiB per segment; multi-segment stores hold more). Built-in <code>--extract-docs</code> parses <code>.docx</code> in pure Rust and <code>.pdf</code> via <code>pdftotext</code>; scanned PDFs still need OCR.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- Research Foundations -->
+  <section id="papers">
+    <div class="sec-bar">
+      <strong>Research Foundations</strong>
+      <span>Four 2025 papers synthesized into one Rust binary</span>
+    </div>
+    <div class="tbl-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Paper</th>
+            <th>arXiv</th>
+            <th>Role in PageVM</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Infini-gram mini</td>
+            <td><a href="https://arxiv.org/abs/2506.12229">2506.12229</a></td>
+            <td class="wrap">Compressed FM-Index self-index (~39–46% raw), O(|pattern|) backward search, prefix continuation frequencies.</td>
+          </tr>
+          <tr>
+            <td>MemR³</td>
+            <td><a href="https://arxiv.org/abs/2512.20237">2512.20237</a></td>
+            <td class="wrap">Closed-loop Evidence-Gap State Machine, grounded evidence atoms, masked stubs on page eviction.</td>
+          </tr>
+          <tr>
+            <td>Recursive Language Models</td>
+            <td><a href="https://arxiv.org/abs/2512.24601">2512.24601</a></td>
+            <td class="wrap">Corpus as addressable external environment; sandboxed <code>eval</code> DSL and Python <code>sub_query()</code> fan-out.</td>
+          </tr>
+          <tr>
+            <td>Sleep-time Compute</td>
+            <td><a href="https://arxiv.org/abs/2504.13171">2504.13171</a></td>
+            <td class="wrap">Offline LSM compaction straight from BWT, Kasai LCP exact duplicate scan, conflict flags, Living Wiki export.</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div>MIT © 2026 <a href="https://github.com/yichen11818">yichen11818</a> · <a href="https://linux.do">LINUX DO</a></div>
+  <div class="ft-links">
+    <a href="https://github.com/yichen11818/pagevm/blob/main/docs/ARCHITECTURE.md">Architecture</a>
+    <a href="https://github.com/yichen11818/pagevm/blob/main/docs/BENCHMARKS.md">Benchmarks</a>
+    <a href="https://github.com/yichen11818/pagevm/blob/main/docs/PAPERS.md">Papers</a>
+    <a href="https://github.com/yichen11818/pagevm/blob/main/CHANGELOG.md">Changelog</a>
+    <a href="https://github.com/yichen11818/pagevm/issues">Issues</a>
+    <a href="https://github.com/yichen11818/pagevm/discussions">Discussions</a>
+  </div>
+</footer>
+
+<script>
+  document.querySelectorAll('.tabs').forEach((group) => {
+    const key = group.dataset.group;
+    const codeEl = document.getElementById(key + '-code');
+    const noteEl = document.getElementById(key + '-note');
+    group.querySelectorAll('.tab').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        group.querySelectorAll('.tab').forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+        codeEl.textContent = btn.dataset.cmd;
+        noteEl.textContent = btn.dataset.note;
+      });
+    });
+  });
+
+  document.querySelectorAll('.copy-btn').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const target = document.getElementById(btn.dataset.copy);
+      try {
+        await navigator.clipboard.writeText(target.textContent);
+        btn.textContent = 'Copied';
+        btn.classList.add('copied');
+        setTimeout(() => {
+          btn.textContent = 'Copy';
+          btn.classList.remove('copied');
+        }, 1400);
+      } catch (_) {
+        const range = document.createRange();
+        range.selectNodeContents(target);
+        const sel = window.getSelection();
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+    });
+  });
+</script>
+</body>
+</html>
