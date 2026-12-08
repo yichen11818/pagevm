@@ -11,7 +11,7 @@ use crate::error::{PageVmError, Result};
 use crate::index::{FmIndex, RepeatedBlock};
 
 pub const PVM_MAGIC: &[u8; 4] = b"PVM1";
-pub const PVM_VERSION: u32 = 1;
+pub const PVM_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -257,7 +257,7 @@ impl Segment {
         let version = u32::from_le_bytes(buf[4..8].try_into().unwrap());
         if version != PVM_VERSION {
             return Err(PageVmError::Format(format!(
-                "unsupported .pvm version {version} (expected {PVM_VERSION})"
+                "unsupported .pvm version {version} (expected {PVM_VERSION}; re-index to upgrade)"
             )));
         }
         let meta_len = u64::from_le_bytes(buf[28..36].try_into().unwrap()) as usize;

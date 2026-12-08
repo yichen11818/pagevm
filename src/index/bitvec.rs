@@ -2,21 +2,27 @@ use std::io::{Read, Write};
 
 use crate::error::{PageVmError, Result};
 
-const TAG_ZERO: u32 = 0;
-const TAG_ONE: u32 = 1;
-const TAG_RAW: u32 = 2;
+const TAG_ZERO: u64 = 0; // 0b00 — all-zero u64 word (0 payload bytes)
+const TAG_ONE: u64 = 1; // 0b01 — all-one  u64 word (0 payload bytes)
+const TAG_RAW: u64 = 2; // 0b10 — mixed    u64 word (8 payload bytes)
 
-/// 12-byte superblock covering 1024 bits (16 x u64 words).
+const EVEN_BITS: u64 = 0x5555_5555_5555_5555; // selects bit 0 of each 2-bit tag (TAG_ONE)
+const ODD_BITS: u64 = 0xAAAA_AAAA_AAAA_AAAA; // selects bit 1 of each 2-bit tag (TAG_RAW)
+
+/// 16-byte cache-line-friendly superblock covering 2048 bits (32 x u64 words).
+/// Four superblocks fit exactly inside a 64-byte CPU cache line.
 /// Any all-zero or all-one 64-bit word is elided completely (0 payload bytes),
 /// exploiting the long runs produced by the Burrows-Wheeler Transform.
+/// Tag metadata overhead is 6.25% (down from 9.38% with 1024-bit superblocks).
 #[derive(Debug, Clone, Copy, Default)]
+#[repr(C)]
 struct SuperBlock {
     rank_base: u32,
     payload_base: u32,
-    tags: u32, // 16 x 2-bit tags
+    tags: u64, // 32 x 2-bit tags
 }
 
-/// Succinct bitvector with uniform-word elision and O(1) superblock rank/access.
+/// Succinct bitvector with uniform-word elision and SWAR bit-parallel popcount rank/access.
 #[derive(Debug, Clone)]
 pub struct CompactBitVec {
     total_bits: u32,
@@ -26,7 +32,8 @@ pub struct CompactBitVec {
 }
 
 impl CompactBitVec {
-    /// Build a compact bitvector from packed little-endian bit words (`bit i` is `(words[i/64] >> (i%64)) & 1`).
+    /// Build a compact bitvector from packed little-endian bit words
+    /// (`bit i` is `(words[i/64] >> (i%64)) & 1`).
     pub fn from_words(total_bits: usize, words: &[u64]) -> Self {
         let total_bits_u32 = total_bits as u32;
         if total_bits == 0 {
@@ -39,14 +46,14 @@ impl CompactBitVec {
         }
 
         let num_words = total_bits.div_ceil(64);
-        let num_sb = num_words.div_ceil(16);
+        let num_sb = num_words.div_ceil(32);
         let mut superblocks = Vec::with_capacity(num_sb);
         let mut payload = Vec::new();
         let mut cum_ones: u32 = 0;
 
         for sb_idx in 0..num_sb {
-            let word_start = sb_idx * 16;
-            let word_end = (word_start + 16).min(num_words);
+            let word_start = sb_idx * 32;
+            let word_end = (word_start + 32).min(num_words);
             let mut sb = SuperBlock {
                 rank_base: cum_ones,
                 payload_base: payload.len() as u32,
@@ -79,6 +86,16 @@ impl CompactBitVec {
             superblocks.push(sb);
         }
 
+        // Completely uniform bitvectors need zero superblocks and zero payload words.
+        if cum_ones == 0 || cum_ones == total_bits_u32 {
+            return Self {
+                total_bits: total_bits_u32,
+                total_ones: cum_ones,
+                superblocks: Vec::new(),
+                payload: Vec::new(),
+            };
+        }
+
         Self {
             total_bits: total_bits_u32,
             total_ones: cum_ones,
@@ -107,39 +124,47 @@ impl CompactBitVec {
         self.total_bits - self.total_ones
     }
 
+    /// Compute `(rank_before_blk, cur_word_tag, payload_index_for_blk)` via SWAR popcnt.
+    /// Zero payload memory loads when all preceding words in the superblock are uniform.
+    #[inline(always)]
+    fn prefix_before_word(&self, sb: SuperBlock, blk: usize) -> (u32, u64, usize) {
+        // `blk` is in `0..32`, so `blk * 2` is in `0..=62` (never shifts by >= 64).
+        let shift = (blk as u32) << 1;
+        let pre_tags = sb.tags & ((1u64 << shift) - 1);
+        let ones_words = (pre_tags & EVEN_BITS).count_ones();
+        let raw_words = (pre_tags & ODD_BITS).count_ones() as usize;
+
+        let mut r = sb.rank_base + (ones_words << 6);
+        let base = sb.payload_base as usize;
+        for j in 0..raw_words {
+            r += unsafe { *self.payload.get_unchecked(base + j) }.count_ones();
+        }
+        let cur_tag = (sb.tags >> shift) & 3;
+        (r, cur_tag, base + raw_words)
+    }
+
     /// Number of `1` bits in `[0, pos)`.
     #[inline]
     pub fn rank1(&self, pos: u32) -> u32 {
-        if pos == 0 {
+        if pos == 0 || self.total_ones == 0 {
             return 0;
         }
         if pos >= self.total_bits {
             return self.total_ones;
         }
+        if self.total_ones == self.total_bits {
+            return pos;
+        }
 
-        let sb_idx = (pos >> 10) as usize;
-        let blk = ((pos >> 6) & 15) as usize;
+        let sb_idx = (pos >> 11) as usize;
+        let blk = ((pos >> 6) & 31) as usize;
         let rem = pos & 63;
 
         let sb = unsafe { *self.superblocks.get_unchecked(sb_idx) };
-        let mut r = sb.rank_base;
-        let mut p = sb.payload_base as usize;
-        let mut tags = sb.tags;
-
-        for _ in 0..blk {
-            match tags & 3 {
-                TAG_ZERO => {}
-                TAG_ONE => r += 64,
-                _ => {
-                    r += unsafe { *self.payload.get_unchecked(p) }.count_ones();
-                    p += 1;
-                }
-            }
-            tags >>= 2;
-        }
+        let (mut r, cur_tag, p) = self.prefix_before_word(sb, blk);
 
         if rem > 0 {
-            match tags & 3 {
+            match cur_tag {
                 TAG_ZERO => {}
                 TAG_ONE => r += rem,
                 _ => {
@@ -165,28 +190,21 @@ impl CompactBitVec {
     #[inline]
     pub fn access_and_rank1(&self, pos: u32) -> (bool, u32) {
         debug_assert!(pos < self.total_bits);
-        let sb_idx = (pos >> 10) as usize;
-        let blk = ((pos >> 6) & 15) as usize;
+        if self.total_ones == 0 {
+            return (false, 0);
+        }
+        if self.total_ones == self.total_bits {
+            return (true, pos);
+        }
+
+        let sb_idx = (pos >> 11) as usize;
+        let blk = ((pos >> 6) & 31) as usize;
         let rem = pos & 63;
 
         let sb = unsafe { *self.superblocks.get_unchecked(sb_idx) };
-        let mut r = sb.rank_base;
-        let mut p = sb.payload_base as usize;
-        let mut tags = sb.tags;
+        let (r, cur_tag, p) = self.prefix_before_word(sb, blk);
 
-        for _ in 0..blk {
-            match tags & 3 {
-                TAG_ZERO => {}
-                TAG_ONE => r += 64,
-                _ => {
-                    r += unsafe { *self.payload.get_unchecked(p) }.count_ones();
-                    p += 1;
-                }
-            }
-            tags >>= 2;
-        }
-
-        match tags & 3 {
+        match cur_tag {
             TAG_ZERO => (false, r),
             TAG_ONE => (true, r + rem),
             _ => {
@@ -200,7 +218,7 @@ impl CompactBitVec {
 
     /// Exact serialized byte footprint.
     pub fn byte_size(&self) -> usize {
-        16 + self.superblocks.len() * 12 + self.payload.len() * 8
+        16 + self.superblocks.len() * 16 + self.payload.len() * 8
     }
 
     pub fn write_to<W: Write>(&self, w: &mut W) -> Result<()> {
@@ -230,15 +248,38 @@ impl CompactBitVec {
         if total_ones > total_bits {
             return Err(PageVmError::Format("corrupt bitvec header".into()));
         }
+        let is_uniform = total_bits == 0 || total_ones == 0 || total_ones == total_bits;
+        let expected_sb = if is_uniform {
+            0
+        } else {
+            (total_bits as usize).div_ceil(2048)
+        };
+        if num_sb != expected_sb {
+            return Err(PageVmError::Format(format!(
+                "corrupt bitvec superblock count: got {num_sb}, expected {expected_sb}"
+            )));
+        }
 
-        let mut sb_buf = vec![0u8; num_sb * 12];
+        let mut sb_buf = vec![0u8; num_sb * 16];
         r.read_exact(&mut sb_buf)?;
         let mut superblocks = Vec::with_capacity(num_sb);
-        for chunk in sb_buf.chunks_exact(12) {
+        for chunk in sb_buf.chunks_exact(16) {
+            let rank_base = u32::from_le_bytes(chunk[0..4].try_into().unwrap());
+            let payload_base = u32::from_le_bytes(chunk[4..8].try_into().unwrap());
+            let tags = u64::from_le_bytes(chunk[8..16].try_into().unwrap());
+            if ((tags & EVEN_BITS) & ((tags & ODD_BITS) >> 1)) != 0 {
+                return Err(PageVmError::Format(
+                    "corrupt bitvec tag value (0b11)".into(),
+                ));
+            }
+            let raw_in_sb = (tags & ODD_BITS).count_ones() as usize;
+            if (payload_base as usize).saturating_add(raw_in_sb) > num_payload {
+                return Err(PageVmError::Format("corrupt bitvec payload bounds".into()));
+            }
             superblocks.push(SuperBlock {
-                rank_base: u32::from_le_bytes(chunk[0..4].try_into().unwrap()),
-                payload_base: u32::from_le_bytes(chunk[4..8].try_into().unwrap()),
-                tags: u32::from_le_bytes(chunk[8..12].try_into().unwrap()),
+                rank_base,
+                payload_base,
+                tags,
             });
         }
 

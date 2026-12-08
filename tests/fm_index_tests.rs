@@ -27,7 +27,7 @@ impl Rng {
 fn test_compact_bitvec_exhaustive_patterns() {
     let mut rng = Rng(0xDEADBEEF_CAFEBABE);
     let lengths = [
-        0usize, 1, 2, 7, 63, 64, 65, 127, 128, 1023, 1024, 1025, 2500, 4099,
+        0usize, 1, 2, 7, 63, 64, 65, 127, 128, 1023, 1024, 1025, 2047, 2048, 2049, 2500, 4096, 5001,
     ];
 
     for &n in &lengths {
