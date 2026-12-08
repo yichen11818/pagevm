@@ -704,3 +704,256 @@ fn test_mmap_rejects_corrupt_bitvec_tag_0b11() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_mcp_setup_merge_backup_vscode_remove_and_doctor() {
+    use pagevm::server::setup::{apply_setup, run_doctor, McpClient, SetupOptions};
+    use serde_json::Value;
+
+    let root = temp_dir("setup_doctor");
+    let proj = root.join("repo");
+    let store_dir = proj.join(".pagevm");
+    fs::create_dir_all(&proj).unwrap();
+    fs::write(
+        proj.join("guide.md"),
+        "# Guide\n\n## Auth\nToken TTL is 15 minutes (`ERR_AUTH_401`).\n",
+    )
+    .unwrap();
+
+    // 1. Seed existing Cursor config with an unrelated server and top-level key; verify preservation + .bak.
+    let cursor_cfg = proj.join(".cursor").join("mcp.json");
+    fs::create_dir_all(cursor_cfg.parent().unwrap()).unwrap();
+    let seed =
+        r#"{"customFlag": true, "mcpServers": {"other": {"command": "node", "args": ["srv.js"]}}}"#;
+    fs::write(&cursor_cfg, seed).unwrap();
+
+    // Dry-run must NOT modify disk or create a backup.
+    let dry = apply_setup(&SetupOptions {
+        client: McpClient::Cursor,
+        project_dir: proj.clone(),
+        store_path: None,
+        binary: Some("pagevm".into()),
+        server_name: "pagevm".into(),
+        budget: 16384,
+        use_mmap: true,
+        watch: true,
+        config_path: None,
+        dry_run: true,
+        remove: false,
+    })
+    .unwrap();
+    assert!(!dry.written);
+    assert_eq!(dry.action, "added");
+    assert_eq!(fs::read_to_string(&cursor_cfg).unwrap(), seed);
+
+    // Real write merges cleanly and creates .bak.
+    let rep = apply_setup(&SetupOptions {
+        client: McpClient::Cursor,
+        project_dir: proj.clone(),
+        store_path: None,
+        binary: Some("pagevm".into()),
+        server_name: "pagevm".into(),
+        budget: 12000,
+        use_mmap: true,
+        watch: true,
+        config_path: None,
+        dry_run: false,
+        remove: false,
+    })
+    .unwrap();
+    assert!(rep.written);
+    assert_eq!(rep.action, "added");
+    let bak_path = rep.backup_path.as_deref().expect("backup path expected");
+    assert_eq!(fs::read_to_string(bak_path).unwrap(), seed);
+
+    let parsed: Value = serde_json::from_str(&fs::read_to_string(&cursor_cfg).unwrap()).unwrap();
+    assert_eq!(parsed["customFlag"], true);
+    assert_eq!(parsed["mcpServers"]["other"]["command"], "node");
+    assert_eq!(parsed["mcpServers"]["pagevm"]["command"], "pagevm");
+    let args = parsed["mcpServers"]["pagevm"]["args"].as_array().unwrap();
+    assert!(args.iter().any(|v| v == "--mmap"));
+    assert!(args.iter().any(|v| v == "--watch"));
+    assert!(args.iter().any(|v| v == "12000"));
+
+    // Idempotent re-run reports unchanged and skips rewrite.
+    let rep2 = apply_setup(&SetupOptions {
+        client: McpClient::Cursor,
+        project_dir: proj.clone(),
+        store_path: None,
+        binary: Some("pagevm".into()),
+        server_name: "pagevm".into(),
+        budget: 12000,
+        use_mmap: true,
+        watch: true,
+        config_path: None,
+        dry_run: false,
+        remove: false,
+    })
+    .unwrap();
+    assert!(!rep2.written);
+    assert_eq!(rep2.action, "unchanged");
+
+    // 2. VS Code uses top-level `servers` and `"type": "stdio"`.
+    let vsc = apply_setup(&SetupOptions {
+        client: McpClient::Vscode,
+        project_dir: proj.clone(),
+        store_path: None,
+        binary: Some("pagevm".into()),
+        server_name: "pagevm".into(),
+        budget: 8192,
+        use_mmap: false,
+        watch: false,
+        config_path: None,
+        dry_run: false,
+        remove: false,
+    })
+    .unwrap();
+    assert!(vsc.written);
+    let vsc_json: Value =
+        serde_json::from_str(&fs::read_to_string(proj.join(".vscode").join("mcp.json")).unwrap())
+            .unwrap();
+    assert_eq!(vsc_json["servers"]["pagevm"]["type"], "stdio");
+    let vsc_args = vsc_json["servers"]["pagevm"]["args"].as_array().unwrap();
+    assert!(!vsc_args.iter().any(|v| v == "--mmap"));
+    assert!(!vsc_args.iter().any(|v| v == "--watch"));
+
+    // 3. Corrupt JSON file must be rejected instead of overwritten.
+    let bad_cfg = root.join("broken.json");
+    fs::write(&bad_cfg, "{ // comment breaks strict json\n").unwrap();
+    let bad_res = apply_setup(&SetupOptions {
+        client: McpClient::ClaudeCode,
+        project_dir: proj.clone(),
+        store_path: None,
+        binary: Some("pagevm".into()),
+        server_name: "pagevm".into(),
+        budget: 16384,
+        use_mmap: true,
+        watch: true,
+        config_path: Some(bad_cfg.clone()),
+        dry_run: false,
+        remove: false,
+    });
+    assert!(bad_res.is_err());
+
+    // 4. Doctor inspects initialized v4 store and detects Cursor + VS Code configs.
+    {
+        let mut store = VmStore::open_or_create(&store_dir, 32, 64).unwrap();
+        store.index_path(&proj, &IndexOptions::default()).unwrap();
+    }
+    let doc_rep = run_doctor(&store_dir, &proj, true);
+    assert!(doc_rep.store.exists);
+    assert!(doc_rep.store.healthy);
+    assert!(doc_rep.store.crc_verified);
+    assert_eq!(doc_rep.store.segment_versions.get("v4").copied(), Some(1));
+    assert!(doc_rep
+        .mcp_clients
+        .iter()
+        .any(|c| c.client == "cursor" && c.status == "configured"));
+    assert!(doc_rep
+        .mcp_clients
+        .iter()
+        .any(|c| c.client == "vscode" && c.status == "configured"));
+
+    // 5. Remove leaves sibling MCP server untouched.
+    let rm = apply_setup(&SetupOptions {
+        client: McpClient::Cursor,
+        project_dir: proj.clone(),
+        store_path: None,
+        binary: Some("pagevm".into()),
+        server_name: "pagevm".into(),
+        budget: 12000,
+        use_mmap: true,
+        watch: true,
+        config_path: None,
+        dry_run: false,
+        remove: true,
+    })
+    .unwrap();
+    assert!(rm.written);
+    assert_eq!(rm.action, "removed");
+    let after_rm: Value = serde_json::from_str(&fs::read_to_string(&cursor_cfg).unwrap()).unwrap();
+    assert!(after_rm["mcpServers"].get("pagevm").is_none());
+    assert_eq!(after_rm["mcpServers"]["other"]["command"], "node");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_markdown_subdivide_keeps_fences_intact_and_verify_quote_high_freq_doc_filter() {
+    let src = temp_dir("fence_and_quote_src");
+    let store_dir = temp_dir("fence_and_quote_store");
+
+    // 1. Oversized single-heading Markdown leaf (> 14 KiB) with multi-language fenced code blocks
+    // containing internal blank lines that used to get sliced mid-fence.
+    let mut md = String::from("# Big Algorithm Page\n\nIntro paragraph before code blocks.\n\n");
+    for i in 0..12 {
+        md.push_str(&format!(
+            "Block {i} explanation text.\n\n```python\ndef algo_variant_{i}(arr):\n"
+        ));
+        for j in 0..28 {
+            md.push_str(&format!(
+                "    step_{j} = arr[0] + {i} + {j}  # keep this code line intact\n"
+            ));
+            if j == 13 {
+                md.push('\n'); // internal blank line inside the code fence!
+            }
+        }
+        md.push_str("    return step_27\n```\n\n");
+    }
+    assert!(md.len() > 14 * 1024);
+    fs::write(src.join("big.md"), &md).unwrap();
+
+    // 2. High-frequency shared line across 24 files (> 16 global locate cap).
+    let shared_line = "const SHARED_AUTH_HEADER = 'X-PageVM-Token';";
+    for i in 0..24 {
+        fs::write(
+            src.join(format!("mod_{i:02}.ts")),
+            format!("{shared_line}\nexport const MOD_ID_{i} = {i};\n"),
+        )
+        .unwrap();
+    }
+
+    let mut store = VmStore::open_or_create(&store_dir, 32, 64).unwrap();
+    store.index_path(&src, &IndexOptions::default()).unwrap();
+
+    // Every generated child page of `big.md` MUST have balanced triple-backtick fences.
+    let live = store.live_docs();
+    let big_doc = live
+        .iter()
+        .find(|d| d.path == "big.md")
+        .expect("big.md indexed");
+    let child_pages: Vec<_> = big_doc.pages.iter().filter(|p| p.local_id > 0).collect();
+    assert!(
+        child_pages.len() >= 2,
+        "expected oversized markdown leaf to subdivide into child pages, got {}",
+        child_pages.len()
+    );
+    for p in child_pages {
+        let (_, content) = store.read_page(&p.addr).unwrap();
+        let fence_count = content
+            .lines()
+            .filter(|ln| ln.trim_start().starts_with("```"))
+            .count();
+        assert_eq!(
+            fence_count % 2,
+            0,
+            "page {} has unbalanced code fence count ({fence_count})",
+            p.addr
+        );
+    }
+
+    // Every single one of the 24 docs (including #23 past the 16-hit cap!) must verify as true.
+    for i in 0..24 {
+        let doc_name = format!("mod_{i:02}.ts");
+        let v = store.verify_quote(shared_line, Some(&doc_name));
+        assert!(v.verified, "expected shared line verified in {doc_name}");
+        assert_eq!(v.exact_match_count, 1);
+    }
+    // And a fabricated quote with doc_filter must still fail cleanly.
+    let bad = store.verify_quote("const SHARED_AUTH_HEADER = 'X-Fake';", Some("mod_23.ts"));
+    assert!(!bad.verified);
+
+    drop(store);
+    let _ = fs::remove_dir_all(&src);
+    let _ = fs::remove_dir_all(&store_dir);
+}

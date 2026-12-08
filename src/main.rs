@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::time::{Duration, Instant};
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use colored::Colorize;
 use serde_json::json;
 
@@ -17,7 +17,42 @@ use pagevm::error::Result;
 use pagevm::index::active_popcount_kernel;
 use pagevm::mmu::page_table::Segment;
 use pagevm::mmu::{IndexOptions, OpenOptions, VmStore};
-use pagevm::server::{http, mcp};
+use pagevm::server::{
+    http, mcp,
+    setup::{apply_setup, run_doctor, McpClient, SetupOptions},
+};
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ClientArg {
+    /// Claude Code project config (`.mcp.json`)
+    ClaudeCode,
+    /// Claude Desktop user config
+    ClaudeDesktop,
+    /// Cursor project config (`.cursor/mcp.json`)
+    Cursor,
+    /// Windsurf user config (`~/.codeium/windsurf/mcp_config.json`)
+    Windsurf,
+    /// VS Code project config (`.vscode/mcp.json`)
+    Vscode,
+    /// Antigravity user config (`~/.gemini/antigravity/mcp_config.json`)
+    Antigravity,
+    /// Print canonical MCP JSON snippet without touching disk
+    Generic,
+}
+
+impl From<ClientArg> for McpClient {
+    fn from(c: ClientArg) -> Self {
+        match c {
+            ClientArg::ClaudeCode => Self::ClaudeCode,
+            ClientArg::ClaudeDesktop => Self::ClaudeDesktop,
+            ClientArg::Cursor => Self::Cursor,
+            ClientArg::Windsurf => Self::Windsurf,
+            ClientArg::Vscode => Self::Vscode,
+            ClientArg::Antigravity => Self::Antigravity,
+            ClientArg::Generic => Self::Generic,
+        }
+    }
+}
 
 #[derive(Parser)]
 #[command(
@@ -217,6 +252,45 @@ enum Commands {
         /// Skip per-file SHA-256 verification.
         #[arg(long)]
         no_verify: bool,
+    },
+    /// Auto-configure PageVM's MCP server in Claude Code, Cursor, VS Code, Claude Desktop, Windsurf, or Antigravity.
+    Setup {
+        /// Target MCP host client (or `generic` to print the JSON snippet).
+        #[arg(value_enum)]
+        client: ClientArg,
+        /// Workspace / repository directory to watch and bind (defaults to current directory).
+        #[arg(long, default_value = ".")]
+        project: PathBuf,
+        /// Override the executable command written to config (defaults to current `pagevm` binary path).
+        #[arg(long)]
+        binary: Option<String>,
+        /// MCP server key name inside `mcpServers` / `servers`.
+        #[arg(long, default_value = "pagevm")]
+        name: String,
+        /// Working-memory RAM token budget per MCP session.
+        #[arg(long, default_value_t = 16384)]
+        budget: u32,
+        /// Disable `--mmap` zero-copy flag in the generated MCP launch args.
+        #[arg(long)]
+        no_mmap: bool,
+        /// Disable `--watch <project>` live auto-reindexing in the generated MCP launch args.
+        #[arg(long)]
+        no_watch: bool,
+        /// Override target JSON configuration file path.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Preview the merged configuration without writing to disk.
+        #[arg(long)]
+        dry_run: bool,
+        /// Remove the PageVM entry from the target configuration file.
+        #[arg(long)]
+        remove: bool,
+    },
+    /// Inspect runtime SIMD kernel, .pagevm store health/format (v3 vs v4), mmap status, and MCP configs.
+    Doctor {
+        /// Project directory to scan for project-scoped MCP configs (`.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`).
+        #[arg(long, default_value = ".")]
+        project: PathBuf,
     },
     /// Run a reproducible benchmark on a directory (compression, throughput, latency vs linear scan, 100% lossless check).
     Bench {
@@ -918,6 +992,163 @@ fn run(cli: Cli) -> Result<()> {
                 }
             }
             if rep.sha256_mismatches > 0 {
+                process::exit(2);
+            }
+        }
+        Commands::Setup {
+            client,
+            project,
+            binary,
+            name,
+            budget,
+            no_mmap,
+            no_watch,
+            config,
+            dry_run,
+            remove,
+        } => {
+            let explicit_store = if cli.store != Path::new(".pagevm") {
+                Some(cli.store.clone())
+            } else {
+                None
+            };
+            let opts = SetupOptions {
+                client: client.into(),
+                project_dir: project,
+                store_path: explicit_store,
+                binary,
+                server_name: name,
+                budget,
+                use_mmap: !no_mmap,
+                watch: !no_watch,
+                config_path: config,
+                dry_run,
+                remove,
+            };
+            let rep = apply_setup(&opts)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else if rep.config_path.is_none() {
+                println!("{}", rep.rendered_config);
+            } else {
+                let tag = if rep.dry_run {
+                    "dry-run".yellow().bold()
+                } else {
+                    "✓".green().bold()
+                };
+                println!(
+                    "{} MCP config {} for {} -> {}",
+                    tag,
+                    rep.action,
+                    rep.client.cyan().bold(),
+                    rep.config_path.as_deref().unwrap_or("")
+                );
+                if let Some(ref bak) = rep.backup_path {
+                    println!("  Backup  : {bak}");
+                }
+                println!("  Store   : {}", rep.store_path);
+                println!("  Project : {}", rep.project_dir);
+                if rep.dry_run {
+                    println!("\n{}", rep.rendered_config);
+                } else if rep.written {
+                    println!(
+                        "  Restart or reload {} to pick up the 17 PageVM MCP tools.",
+                        rep.client
+                    );
+                }
+            }
+        }
+        Commands::Doctor { project } => {
+            let rep = run_doctor(&cli.store, &project, cli.verify);
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else {
+                println!(
+                    "{}",
+                    format!("PageVM Doctor v{}", rep.version).cyan().bold()
+                );
+                println!("  Binary          : {}", rep.binary_path);
+                println!(
+                    "  Platform / SIMD : {}-{} (popcount kernel: {})",
+                    rep.os,
+                    rep.arch,
+                    rep.popcount_kernel.green().bold()
+                );
+                println!(
+                    "  Segment format  : PVM1 v{} (v3 backward-compatible)",
+                    rep.current_pvm_version
+                );
+                println!("\n{}", "Store".bold());
+                println!("  Path            : {}", rep.store.path);
+                if !rep.store.exists {
+                    println!("  Status          : {}", "not initialized".yellow());
+                } else if !rep.store.healthy {
+                    println!(
+                        "  Status          : {} ({})",
+                        "unhealthy".red().bold(),
+                        rep.store.error.as_deref().unwrap_or("unknown error")
+                    );
+                } else {
+                    let vers = if rep.store.segment_versions.is_empty() {
+                        "none".to_string()
+                    } else {
+                        rep.store
+                            .segment_versions
+                            .iter()
+                            .map(|(k, v)| format!("{k}×{v}"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    };
+                    println!(
+                        "  Status          : {} ({} docs, {} pages, {} segs [{}], {} tombstones)",
+                        "ok".green().bold(),
+                        rep.store.live_docs,
+                        rep.store.total_pages,
+                        rep.store.segment_count,
+                        vers,
+                        rep.store.tombstoned_docs
+                    );
+                    println!(
+                        "  Footprint       : {} -> {} ({:.1}% of raw)",
+                        fmt_bytes(rep.store.live_raw_bytes),
+                        fmt_bytes(rep.store.total_pvm_bytes),
+                        rep.store.compression_ratio * 100.0
+                    );
+                    println!(
+                        "  mmap zero-copy  : {} (open {:.1} ms, crc verified: {})",
+                        if rep.store.mmap_zero_copy {
+                            "true".green().bold()
+                        } else {
+                            "false".yellow()
+                        },
+                        rep.store.mmap_open_ms.unwrap_or(0.0),
+                        rep.store.crc_verified
+                    );
+                }
+                println!("\n{}", "MCP Clients".bold());
+                for c in &rep.mcp_clients {
+                    let badge = match c.status.as_str() {
+                        "configured" => "configured ".green().bold(),
+                        "file_exists" => "file_exists".dimmed(),
+                        "invalid_json" => "invalid    ".red().bold(),
+                        _ => "not_found  ".dimmed(),
+                    };
+                    println!(
+                        "  {:<15} [{}] ({:<7}) {}",
+                        c.display_name,
+                        badge,
+                        c.scope,
+                        c.config_path.as_deref().unwrap_or("-")
+                    );
+                }
+                if !rep.recommendations.is_empty() {
+                    println!("\n{}", "Notes".bold());
+                    for r in &rep.recommendations {
+                        println!("  - {r}");
+                    }
+                }
+            }
+            if rep.store.exists && !rep.store.healthy {
                 process::exit(2);
             }
         }
