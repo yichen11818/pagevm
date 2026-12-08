@@ -9,7 +9,7 @@
 
 [![CI](https://github.com/yichen11818/pagevm/actions/workflows/ci.yml/badge.svg)](https://github.com/yichen11818/pagevm/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-34d399.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/Rust-单二进制%20(~6.2%20MiB)-38bdf8.svg)](Cargo.toml)
+[![Rust](https://img.shields.io/badge/Rust-单二进制%20(~6.3%20MiB)-38bdf8.svg)](Cargo.toml)
 [![MCP](https://img.shields.io/badge/MCP-17%20个原生工具-fbbf24.svg)](#一键接入-mcp-server)
 
 [English](README.md) | **简体中文**
@@ -28,8 +28,8 @@
 
 **PageVM 借鉴操作系统虚拟内存，把 4 篇前沿论文融合成一个纯 Rust 单二进制引擎：**
 
-- **压缩 FM-Index 自索引（磁盘交换区）**：纯 Rust 线性时间 `SA-IS` 后缀数组 + BWT + Huffman 形状小波树（配合全 0 / 全 1 `u64` 字消除 `CompactBitVec`）+ 位压缩采样 `SA/ISA`。**磁盘上不存第二份原文**，`.pvm` 文件只有**原文体积的 ~42–50%**，却支持 **100% SHA-256 无损字节还原**与 **`O(|pattern|)` 微秒级精确子串统计**（原生支持中英文、代码符号与 Emoji）。
-- **原生结构页表（MMU）**：毫秒级解析 Markdown 标题树（兼容 YAML Frontmatter、防代码块伪标题）、源码符号（Rust / Python / TS / JS / Go / Java / C / C++ / C#）、TOML / YAML / HTML 及跨文档双向引用 — **入库零 LLM API 调用**。
+- **压缩 FM-Index 自索引（磁盘交换区）**：纯 Rust 线性时间 `SA-IS` 后缀数组 + BWT + Huffman 形状小波树（2048-bit 缓存行对齐双向 SWAR `POPCNT` `CompactBitVec`）+ 位压缩采样 `SA/ISA`。**磁盘上不存第二份原文**，`.pvm` 文件只有**原文体积的 ~40–48%**（FM-Index 核心低至 **34.4%**），却支持 **100% SHA-256 无损字节还原**（`pagevm export`）与 **`O(|pattern|)` 微秒级精确子串统计**。
+- **原生结构页表（MMU）**：毫秒级解析 Markdown 标题树（兼容 YAML Frontmatter、防代码块伪标题）、源码符号（Rust / Python / TS / JS 含箭头函数 / Go / Java / C / C++ / C#）、JSON、SQL DDL、TOML / YAML / HTML 及跨文档双向引用 — **入库零 LLM API 调用**。
 - **工作内存分页器与上下文 GC（RAM）**：按严格的 Token 预算挂载完整结构页（`doc.md#p4`），支持 `pin` 与自动 LRU 换出；内置 **MemR³ 证据缺口状态机**（`retrieve → page_in → record_evidence → evict → answer`），消化完毕的页面立刻被掩码为单行 stub 释放显存/上下文，同时保留已验证的证据 ID。
 - **FM-Index 逐字引用校验**：每条证据引文自动通过 FM-Index 反向搜索验证，**杜绝幻觉引用**。
 - **可编程 RLM 运行时**：支持安全沙箱查询脚本（`pagevm eval`）与递归 `sub_query()` 子模型分治。
@@ -43,16 +43,16 @@
 
 ## 实测基准（真实开源仓库）
 
-以下数据均由 `pagevm bench` 在同一台机器实测得出（Windows 11，AMD Ryzen 7 7800X3D，单二进制 `6.16 MiB`，**0 次 LLM 调用，0 个 Embedding 模型**）：
+以下数据均由 `pagevm bench` 在同一台机器实测得出（Windows 11，AMD Ryzen 7 7800X3D，单二进制 `6.27 MiB`，`PVM1` v2，**0 次 LLM 调用，0 个 Embedding 模型**）：
 
-| 真实语料库 | 文件数 | 结构页数 | 原始体积 | `.pvm` 总大小（含页表） | FM-Index 核心 | 建库耗时 | 冷加载 + CRC32 | 无损校验 (SHA-256) | `count()` p50 | 全文线性扫描 p50 | **加速比** | 单页无损还原 p50 |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | ---: | ---: | ---: | ---: |
-| `pagevm` 自身 (`SA/32`) | 47 | 408 | 384.0 KiB | **253.4 KiB (66.0%)** | 226.5 KiB (59.0%) | 73 ms | 1.8 ms | 47 / 47 | **2.0 µs** | 124.9 µs | **62.5×** | 32.2 µs |
-| `hello-algo` (`SA/32` 默认) | 3,276 | 9,128 | 8.44 MiB | **4.21 MiB (49.9%)** | 3.70 MiB (43.8%) | 3.30 s | 18.6 ms | 3,276 / 3,276 | **3.4 µs** | 2,326.8 µs | **684.4×** | 271.2 µs |
-| `hello-algo` (`SA/64`, `ISA/128`) | 3,276 | 9,128 | 8.44 MiB | **3.62 MiB (42.9%)** | **3.10 MiB (36.7%)** | 3.29 s | 17.2 ms | 3,276 / 3,276 | **3.4 µs** | 2,447.3 µs | **719.8×** | 267.1 µs |
-| `new-api` (`SA/64`, `ISA/128`) | 2,802 | 22,647 | 28.05 MiB | **12.77 MiB (45.5%)** | **11.39 MiB (40.6%)** | **5.98 s** | **47.0 ms** | **2,802 / 2,802** | **4.4 µs** | 9,960.9 µs | **2,263.8×** | 180.8 µs |
+| 真实语料库 | 文件数 | 结构页数 | 原始体积 | `.pvm` 总大小（含页表） | FM-Index 核心 | 建库耗时 | 无损校验 (SHA-256) | `count()` p50 | `raw_locate(10)` p50 | `Store locate(10)` p50 | 线性扫描 p50 | **加速比** |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: | ---: | ---: | ---: | ---: | ---: |
+| `pagevm` 自身 (`SA/32`) | 50 | 464 | 448.1 KiB | **287.9 KiB (64.2%)** | 256.8 KiB (57.3%) | 75 ms | 50 / 50 | **2.0 µs** | 20.7 µs | 236.3 µs | 138.2 µs | **69.1×** |
+| `hello-algo` (`SA/32` 默认) | 3,276 | 9,140 | 8.44 MiB | **4.04 MiB (47.9%)** | 3.50 MiB (41.4%) | 3.71 s | 3,276 / 3,276 | **4.1 µs** | **32.8 µs** | 383.6 µs | 2,846.0 µs | **694.1×** |
+| `hello-algo` (`SA/64`, `ISA/128`) | 3,276 | 9,140 | 8.44 MiB | **3.45 MiB (40.8%)** | **2.90 MiB (34.4%)** | 3.56 s | 3,276 / 3,276 | **4.0 µs** | 62.1 µs | 408.9 µs | 2,750.3 µs | **687.6×** |
+| `new-api` (`SA/64`, `ISA/128`) | 2,802 | 23,824 | 28.05 MiB | **12.28 MiB (43.8%)** | **10.78 MiB (38.4%)** | **6.45 s** | **2,802 / 2,802** | **6.6 µs** | **209.5 µs** | 1,179.7 µs | 11,756.0 µs | **1,781.2×** |
 
-> 当语料体积增长 **75 倍**（`384 KiB → 28.05 MiB`）时，线性扫描耗时暴涨 **79.8 倍**（`125 µs → 9,961 µs`），而 PageVM 的 FM-Index `count()` 几乎保持常数级（**`2.0 µs → 4.4 µs`**）。任意目录执行 `pagevm bench <目录>` 即可一键复现。详见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
+> 当语料体积增长 **64 倍**（`448 KiB → 28.05 MiB`）时，线性扫描耗时暴涨 **85 倍**（`138 µs → 11,756 µs`），而 PageVM 的 FM-Index `count()` 始终停留在**个位数微秒（`2.0 µs → 6.6 µs`）**。详见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
 
 ---
 
@@ -89,8 +89,9 @@ cargo build --release
 ./target/release/pagevm search "ERR_[A-Z_]+_[0-9]+" --regex
 ./target/release/pagevm search "ERR_" --next
 
-# 5. 直接从压缩 BWT 无损还原完整结构页
+# 5. 直接从压缩 BWT 无损还原单页，或一键恢复整个知识库并校验 SHA-256
 ./target/release/pagevm read "rfc_002_auth_v2.md#p4"
+./target/release/pagevm export ./restored_kb
 
 # 6. 校验逐字引文（防幻觉）
 ./target/release/pagevm verify "15 minutes"

@@ -14,9 +14,10 @@ PageVM replaces that entire stack with a single **lossless compressed self-index
    - Frequent bytes sit near the root (zero-order entropy coding `H_0`).
    - BWT clusters characters sharing similar right-hand contexts, creating long runs of identical bits inside every wavelet node's bitvector.
 4. **Uniform-Word-Elided `CompactBitVec` (`src/index/bitvec.rs`)**:
-   - Groups bits into 1024-bit superblocks (`16 × u64` words) with a 12-byte header (`rank_base: u32`, `payload_base: u32`, `tags: u32` storing 16 × 2-bit tags).
-   - Tag `00` = all-zero `u64` (**0 payload bytes**); tag `01` = all-one `u64` (**0 payload bytes**); tag `10` = mixed `u64` stored in `payload`.
-   - `rank1(i)` and `access_and_rank1(i)` execute in constant time directly over compressed blocks with **zero decompression**.
+   - Groups bits into **2048-bit cache-line-friendly superblocks** (`32 × u64` words) with a `16`-byte `#[repr(C)]` header (`rank_base: u32`, `payload_base: u32`, `tags: u64` storing 32 × 2-bit tags — 4 superblocks fit exactly per 64-byte cache line, only **6.25%** metadata overhead).
+   - Tag `00` = all-zero `u64` (**0 payload bytes**); tag `01` = all-one `u64` (**0 payload bytes**); tag `10` = mixed `u64` stored in `payload`. Completely uniform bitvectors store zero superblocks and zero payload words.
+   - **Bidirectional SWAR popcount scan**: counts `TAG_ONE` and `TAG_RAW` masks in parallel with `count_ones()`. For `blk <= 16` accumulates forward from `sb.rank_base`; for `blk > 16` subtracts backward from `superblocks[sb_idx + 1].rank_base`, cutting worst-case payload word pops strictly in half (`31 → 15`) with zero extra memory.
+   - `read_from` strictly validates tag legality (`0b11` rejected), payload-base continuity, and rank monotonicity before any unchecked indexing occurs.
 5. **Bit-Packed Sampled SA & ISA (`src/index/packed.rs`)**:
    - Sampled `SA[i]` for `i % sa_rate == 0` (default `32`) maps any suffix-array row back to its corpus offset via LF-mapping without an extra `is_sampled` bitmap.
    - Sampled `ISA[p]` for `p % isa_rate == 0` (default `64`) allows **100% lossless byte-exact reconstruction** of any range `[start, end)` directly backward through the BWT — no duplicate raw text is ever stored on disk.
@@ -40,8 +41,10 @@ Every `VmStore::open()` verifies the trailing CRC32 checksum across the entire p
 Rather than slicing every 512 tokens with arbitrary overlap, PageVM parses each document's **native logical tree** in milliseconds with **zero LLM calls**:
 
 - **Markdown**: YAML frontmatter (`title`, `version`, `date`, `author`, `status`, `supersedes`, `tags`), code-fence-aware ATX heading tree (`H1..H6`), preamble, `[md](links)`, and `[[wikilinks]]`.
-- **Source Code**: Rust, Python, TypeScript/JavaScript, Go, Java/Kotlin, C/C++, C# — functions, structs, classes, traits, impls, enums, interfaces, modules, and import/use edges.
-- **Configs & Markup**: TOML/INI sections, YAML top-level keys, HTML headings & links.
+- **Source Code**: Rust, Python, TypeScript/JavaScript (including `const fn = (...) => {` arrow functions), Go, Java/Kotlin, C/C++, C# — functions, structs, classes, traits, impls, enums, interfaces, modules, and import/use edges.
+- **Configs, Schemas & Markup**: TOML/INI sections, YAML top-level keys, pretty-printed JSON top-level keys, SQL DDL (`CREATE TABLE / VIEW / INDEX / FUNCTION / PROCEDURE / TRIGGER`), and HTML headings & links.
+- **Zero Per-File Regex Overhead**: All parser regular expressions are compiled once via `std::sync::OnceLock`, preceded by fast literal pre-checks, with `O(n)` deferred page token accounting (`push_open_page` → `finalize_page_span`).
+- **Sparse Line Anchors**: Stores byte offsets every `16` lines (`LINE_ANCHOR_STRIDE = 16`) so `locate()` combines line/column counting and UTF-8 snippet extraction into a **single BWT pass** (with an 8 KiB guard against minified single-line bundles).
 - **Safety Subdivision**: Only if an unstructured leaf exceeds 12 KiB without subheadings, child `paragraph_group` pages are added strictly on blank-line (`\n\n`) boundaries while keeping the parent section completely intact.
 
 Every page receives a stable virtual address `{doc_path}#p{local_id}` covering exact `[byte_start, byte_end)` and 1-indexed `[line_start, line_end)`.

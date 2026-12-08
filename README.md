@@ -9,7 +9,7 @@
 
 [![CI](https://github.com/yichen11818/pagevm/actions/workflows/ci.yml/badge.svg)](https://github.com/yichen11818/pagevm/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-34d399.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/Rust-Single%20Binary%20(~6.2%20MiB)-38bdf8.svg)](Cargo.toml)
+[![Rust](https://img.shields.io/badge/Rust-Single%20Binary%20(~6.3%20MiB)-38bdf8.svg)](Cargo.toml)
 [![MCP](https://img.shields.io/badge/MCP-17%20Native%20Tools-fbbf24.svg)](#drop-in-mcp-server)
 
 **English** | [简体中文](README_CN.md)
@@ -28,8 +28,8 @@ Traditional RAG tries to bolt external memory onto LLMs using three destructive 
 
 **PageVM treats external knowledge like an OS Virtual Memory subsystem:**
 
-- **Compressed Self-Index (`Disk Swap`)**: Pure-Rust linear-time `SA-IS` + Burrows-Wheeler Transform + Huffman-shaped Wavelet Tree with uniform-word elision + bit-packed sampled `SA`/`ISA`. **No raw text copy is stored on disk** — `.pvm` files shrink to **~42–50% of raw size** while reconstructing every byte **100% losslessly** and answering exact substring counts in **`O(|pattern|)` microseconds**.
-- **Native Structural Page Table (`MMU`)**: Parses Markdown heading trees (with YAML frontmatter & code-fence safety), source code symbols (Rust, Python, TS/JS, Go, Java, C/C++, C#), TOML/YAML/HTML, and cross-document backlinks in milliseconds — **zero LLM API calls to ingest**.
+- **Compressed Self-Index (`Disk Swap`)**: Pure-Rust linear-time `SA-IS` + Burrows-Wheeler Transform + Huffman-shaped Wavelet Tree with 2048-bit bidirectional SWAR popcount superblocks + bit-packed sampled `SA`/`ISA`. **No raw text copy is stored on disk** — `.pvm` files shrink to **~40–48% of raw size** (`34–41%` FM-Index core) while reconstructing every byte **100% losslessly** (`pagevm export`) and answering exact substring counts in **`O(|pattern|)` microseconds**.
+- **Native Structural Page Table (`MMU`)**: Parses Markdown heading trees (with YAML frontmatter & code-fence safety), source code symbols (Rust, Python, TS/JS incl. arrow functions, Go, Java, C/C++, C#), JSON, SQL DDL, TOML/YAML/HTML, and cross-document backlinks in milliseconds — **zero LLM API calls to ingest**.
 - **Working-Memory Pager & Context GC (`RAM`)**: Mount intact pages (`doc.md#p4`) under a strict token budget with `pin` and automatic LRU eviction. Implements the **MemR³ Evidence-Gap State Machine** (`retrieve → page_in → record_evidence → evict → answer`), masking digested pages into 1-line stubs while retaining verified evidence IDs.
 - **Verbatim Citation Proofs**: Every recorded quote is checked directly against the compressed FM-Index — fabricated citations are immediately flagged `UNVERIFIED`.
 - **Programmable RLM Runtime**: Run safe multi-step query scripts (`pagevm eval`) or recursive `sub_query()` fan-outs in Python / autonomous `pagevm ask`.
@@ -43,16 +43,16 @@ Traditional RAG tries to bolt external memory onto LLMs using three destructive 
 
 ## Measured Benchmarks
 
-All numbers below were measured directly with `pagevm bench` (single-threaded Rust release binary `6.16 MiB`, zero LLM calls, zero embedding models) on real open-source repositories (Windows 11, AMD Ryzen 7 7800X3D):
+All numbers below were measured directly with `pagevm bench` (single-threaded Rust release binary `6.27 MiB`, `PVM1` v2, zero LLM calls, zero embedding models) on real open-source repositories (Windows 11, AMD Ryzen 7 7800X3D):
 
-| Real-World Corpus | Docs | Pages | Raw Size | `.pvm` Total (incl. Page Table) | FM-Index Core | Build Time | Cold Load + CRC32 | Lossless SHA-256 | `count()` p50 | Linear Scan p50 | **Speedup** | Page Extract p50 |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | ---: | ---: | ---: | ---: |
-| `pagevm` (self, `SA/32`) | 47 | 408 | 384.0 KiB | **253.4 KiB (66.0%)** | 226.5 KiB (59.0%) | 73 ms | 1.8 ms | 47 / 47 | **2.0 µs** | 124.9 µs | **62.5×** | 32.2 µs |
-| `hello-algo` (`SA/32`, default) | 3,276 | 9,128 | 8.44 MiB | **4.21 MiB (49.9%)** | 3.70 MiB (43.8%) | 3.30 s | 18.6 ms | 3,276 / 3,276 | **3.4 µs** | 2,326.8 µs | **684.4×** | 271.2 µs |
-| `hello-algo` (`SA/64`, `ISA/128`) | 3,276 | 9,128 | 8.44 MiB | **3.62 MiB (42.9%)** | **3.10 MiB (36.7%)** | 3.29 s | 17.2 ms | 3,276 / 3,276 | **3.4 µs** | 2,447.3 µs | **719.8×** | 267.1 µs |
-| `new-api` (`SA/64`, `ISA/128`) | 2,802 | 22,647 | 28.05 MiB | **12.77 MiB (45.5%)** | **11.39 MiB (40.6%)** | **5.98 s** | **47.0 ms** | **2,802 / 2,802** | **4.4 µs** | 9,960.9 µs | **2,263.8×** | 180.8 µs |
+| Real-World Corpus | Docs | Pages | Raw Size | `.pvm` Total (incl. Page Table) | FM-Index Core | Build Time | Lossless SHA-256 | `count()` p50 | `raw_locate(10)` p50 | `Store locate(10)` p50 | Linear Scan p50 | **Speedup** |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: | ---: | ---: | ---: | ---: | ---: |
+| `pagevm` (self, `SA/32`) | 50 | 464 | 448.1 KiB | **287.9 KiB (64.2%)** | 256.8 KiB (57.3%) | 75 ms | 50 / 50 | **2.0 µs** | 20.7 µs | 236.3 µs | 138.2 µs | **69.1×** |
+| `hello-algo` (`SA/32`, default) | 3,276 | 9,140 | 8.44 MiB | **4.04 MiB (47.9%)** | 3.50 MiB (41.4%) | 3.71 s | 3,276 / 3,276 | **4.1 µs** | **32.8 µs** | 383.6 µs | 2,846.0 µs | **694.1×** |
+| `hello-algo` (`SA/64`, `ISA/128`) | 3,276 | 9,140 | 8.44 MiB | **3.45 MiB (40.8%)** | **2.90 MiB (34.4%)** | 3.56 s | 3,276 / 3,276 | **4.0 µs** | 62.1 µs | 408.9 µs | 2,750.3 µs | **687.6×** |
+| `new-api` (`SA/64`, `ISA/128`) | 2,802 | 23,824 | 28.05 MiB | **12.28 MiB (43.8%)** | **10.78 MiB (38.4%)** | **6.45 s** | **2,802 / 2,802** | **6.6 µs** | **209.5 µs** | 1,179.7 µs | 11,756.0 µs | **1,781.2×** |
 
-> Across a **75×** jump in corpus size (`384 KiB → 28.05 MiB`), full linear scan latency grew **79.8×** (`125 µs → 9,961 µs`), while PageVM's FM-Index `count()` stayed virtually flat (**`2.0 µs → 4.4 µs`**). Reproduce on any folder with `pagevm bench <path>`. See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for full `p95`, `locate(10)`, and storage breakdown.
+> Across a **64×** jump in corpus size (`448 KiB → 28.05 MiB`), full linear scan latency grew **85×** (`138 µs → 11,756 µs`), while PageVM's FM-Index `count()` stayed in **single-digit microseconds (`2.0 µs → 6.6 µs`)**. Reproduce on any folder with `pagevm bench <path>`. See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for full `p95`, cold load, page extract, and `v0.1.0` comparison.
 
 ---
 
@@ -122,8 +122,9 @@ pagevm search "15 分钟" --exact
 pagevm search "ERR_[A-Z_]+_[0-9]+" --regex
 pagevm search "ERR_" --next
 
-# 6. Losslessly reconstruct a page straight from the compressed BWT
+# 6. Losslessly reconstruct a page — or restore the ENTIRE corpus with SHA-256 verification!
 pagevm read "rfc_002_auth_v2.md#p4"
+pagevm export ./restored_kb
 
 # 7. Verify a verbatim quote (exit code 0 = VERIFIED, 2 = UNVERIFIED)
 pagevm verify "15 minutes"

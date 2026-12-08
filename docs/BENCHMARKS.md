@@ -17,7 +17,8 @@ cargo build --release
 - **CPU**: AMD Ryzen 7 7800X3D (single-threaded query & SA-IS execution)
 - **RAM**: 64 GiB DDR5
 - **OS**: Windows 11 Pro x86_64
-- **Rust**: `rustc 1.96.0` (`--release`, `opt-level = 3`, `lto = "thin"`, stripped binary: `6,457,344` bytes / `6.16 MiB`)
+- **Rust**: `rustc 1.96.0` (`--release`, `opt-level = 3`, `lto = "thin"`, stripped binary: `6,573,568` bytes / `6.27 MiB`)
+- **Format**: `PVM1` v2 (2048-bit bidirectional SWAR `CompactBitVec`, `LINE_ANCHOR_STRIDE = 16`)
 - **Date**: 2026-12-08
 
 ## Detailed Results
@@ -26,10 +27,10 @@ cargo build --release
 
 | Corpus | Config | Live Docs | Pages | Raw Size | `.pvm` Total | `% of Raw` | FM-Index | Wavelet Tree | Sampled SA | Sampled ISA | Page Table (gzip) | Est. Naive Vector RAG* |
 | :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pagevm` (self) | `SA/32 ISA/64` | 47 | 408 | 384.0 KiB | **253.4 KiB** | 66.0% | 226.5 KiB (59.0%) | 182.7 KiB | 28.5 KiB | 14.3 KiB | 26.8 KiB | ~5.06 MiB (20.4×) |
-| `hello-algo` | `SA/32 ISA/64` | 3,276 | 9,128 | 8.44 MiB | **4.21 MiB** | 49.9% | 3.70 MiB (43.8%) | 2.51 MiB | 810.7 KiB | 405.4 KiB | 530.9 KiB | ~113.96 MiB (27.0×) |
-| `hello-algo` | `SA/64 ISA/128` | 3,276 | 9,128 | 8.44 MiB | **3.62 MiB** | **42.9%** | 3.10 MiB (36.7%) | 2.51 MiB | 405.4 KiB | 202.7 KiB | 530.9 KiB | ~113.96 MiB (31.5×) |
-| `new-api` | `SA/64 ISA/128` | 2,802 | 22,647 | 28.05 MiB | **12.77 MiB** | **45.5%** | 11.39 MiB (40.6%) | 9.33 MiB | 1.37 MiB | 701.4 KiB | 1.38 MiB | ~378.73 MiB (29.7×) |
+| `pagevm` (self) | `SA/32 ISA/64` | 50 | 464 | 448.1 KiB | **287.9 KiB** | 64.2% | 256.8 KiB (57.3%) | 205.8 KiB | 33.3 KiB | 16.6 KiB | 31.0 KiB | ~5.91 MiB (21.0×) |
+| `hello-algo` | `SA/32 ISA/64` | 3,276 | 9,140 | 8.44 MiB | **4.04 MiB** | 47.9% | 3.50 MiB (41.4%) | 2.31 MiB | 810.7 KiB | 405.4 KiB | 555.3 KiB | ~113.96 MiB (28.2×) |
+| `hello-algo` | `SA/64 ISA/128` | 3,276 | 9,140 | 8.44 MiB | **3.45 MiB** | **40.8%** | **2.90 MiB (34.4%)** | 2.31 MiB | 405.4 KiB | 202.7 KiB | 555.3 KiB | ~113.96 MiB (33.1×) |
+| `new-api` | `SA/64 ISA/128` | 2,802 | 23,824 | 28.05 MiB | **12.28 MiB** | **43.8%** | **10.78 MiB (38.4%)** | 8.72 MiB | 1.37 MiB | 701.4 KiB | 1.50 MiB | ~378.73 MiB (30.8×) |
 
 *\*Theoretical storage estimate for naive vector RAG: raw text copy + 1 embedding per 512-byte chunk (`1536 × 4 B` FP32) + `256 B` HNSW graph/metadata overhead per chunk. Actual production vector databases vary with quantization (int8/binary) and chunk overlap.*
 
@@ -37,26 +38,36 @@ cargo build --release
 
 | Corpus | Config | Build Time | Throughput | Cold Load + CRC32 | Lossless SHA-256 Roundtrip | LLM / Embedding Calls |
 | :--- | :---: | ---: | ---: | ---: | :---: | :---: |
-| `pagevm` (self) | `SA/32 ISA/64` | 73.0 ms | 5.14 MiB/s | 1.8 ms | 47 / 47 (100%) | 0 |
-| `hello-algo` | `SA/32 ISA/64` | 3,296.0 ms | 2.56 MiB/s | 18.6 ms | 3,276 / 3,276 (100%) | 0 |
-| `hello-algo` | `SA/64 ISA/128` | 3,288.1 ms | 2.57 MiB/s | 17.2 ms | 3,276 / 3,276 (100%) | 0 |
-| `new-api` | `SA/64 ISA/128` | 5,980.0 ms | 4.69 MiB/s | 47.0 ms | 2,802 / 2,802 (100%) | 0 |
+| `pagevm` (self) | `SA/32 ISA/64` | 74.6 ms | 5.86 MiB/s | 2.0 ms | 50 / 50 (100%) | 0 |
+| `hello-algo` | `SA/32 ISA/64` | 3,706.6 ms | 2.28 MiB/s | 27.7 ms | 3,276 / 3,276 (100%) | 0 |
+| `hello-algo` | `SA/64 ISA/128` | 3,561.3 ms | 2.37 MiB/s | 24.4 ms | 3,276 / 3,276 (100%) | 0 |
+| `new-api` | `SA/64 ISA/128` | 6,448.7 ms | 4.35 MiB/s | 66.3 ms | 2,802 / 2,802 (100%) | 0 |
 
 ### 3. Query Latency (µs, sampled real corpus identifiers)
 
-| Corpus | Config | Queries | `count()` p50 / p95 | `locate(10)`* p50 / p95 | `search_pages()` p50 / p95 | Page Extract p50 | Linear Scan p50 / p95 | `count()` Speedup |
-| :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pagevm` (self) | `SA/32 ISA/64` | 40 | **2.0** / 3.7 µs | 371.2 / 969.2 µs | 445.2 / 1,022.5 µs | 32.2 µs | 124.9 / 184.3 µs | **62.5×** |
-| `hello-algo` | `SA/32 ISA/64` | 50 | **3.4** / 6.1 µs | 591.1 / 1,825.3 µs | 741.6 / 2,970.7 µs | 271.2 µs | 2,326.8 / 3,018.0 µs | **684.4×** |
-| `hello-algo` | `SA/64 ISA/128` | 50 | **3.4** / 5.6 µs | 653.3 / 1,989.3 µs | 1,026.0 / 3,892.5 µs | 267.1 µs | 2,447.3 / 3,183.0 µs | **719.8×** |
-| `new-api` | `SA/64 ISA/128` | 50 | **4.4** / 7.4 µs | 1,552.6 / 3,040.0 µs | 3,372.9 / 9,005.7 µs | 180.8 µs | 9,960.9 / 13,058.1 µs | **2,263.8×** |
+| Corpus | Config | Queries | `count()` p50 / p95 | `raw_locate(10)`* p50 / p95 | `Store locate(10)`** p50 / p95 | `search_pages()` p50 / p95 | Page Extract p50 | Linear Scan p50 / p95 | `count()` Speedup |
+| :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pagevm` (self) | `SA/32 ISA/64` | 40 | **2.0** / 3.9 µs | **20.7** / 44.3 µs | 236.3 / 639.0 µs | 294.1 / 745.5 µs | 36.9 µs | 138.2 / 201.9 µs | **69.1×** |
+| `hello-algo` | `SA/32 ISA/64` | 50 | **4.1** / 8.1 µs | **32.8** / 72.3 µs | 383.6 / 1,134.2 µs | 754.5 / 2,034.7 µs | 270.6 µs | 2,846.0 / 3,883.9 µs | **694.1×** |
+| `hello-algo` | `SA/64 ISA/128` | 50 | **4.0** / 6.4 µs | **62.1** / 146.3 µs | 408.9 / 1,321.0 µs | 867.9 / 2,986.8 µs | 276.9 µs | 2,750.3 / 3,549.3 µs | **687.6×** |
+| `new-api` | `SA/64 ISA/128` | 50 | **6.6** / 10.1 µs | **209.5** / 344.9 µs | 1,179.7 / 2,127.1 µs | 3,706.7 / 9,157.5 µs | 170.7 µs | 11,756.0 / 14,587.9 µs | **1,781.2×** |
 
-*\*`locate(10)` includes full resolution of 10 hits straight from the compressed BWT: `SA` offset recovery, enclosing structural page lookup, exact 1-indexed `(line, col)` calculation via 32-line sparse anchors, and `±40 B` UTF-8 context snippet reconstruction.*
+*\*`raw_locate(10)`: pure FM-Index backward search + sampled `SA` offset resolution (no snippet extraction).*
+*\*\*`Store locate(10)`: full resolution straight from the compressed BWT in a single combined pass — `SA` offset recovery, enclosing structural page lookup, exact 1-indexed `(line, col)` via 16-line sparse anchors, and `±40 B` UTF-8 context snippet reconstruction.*
+
+### 4. Optimization Delta vs `v0.1.0`
+
+| Corpus | `.pvm` Ratio (`v0.1.0` → now) | FM-Index Core (`v0.1.0` → now) | `Store locate(10)` p50 (`v0.1.0` → now) | `Store locate(10)` p95 (`v0.1.0` → now) |
+| :--- | :---: | :---: | :---: | :---: |
+| `pagevm` (`SA/32`) | 66.0% → **64.2%** | 59.0% → **57.3%** | 371.2 → **236.3 µs (-36%)** | 969.2 → **639.0 µs (-34%)** |
+| `hello-algo` (`SA/32`) | 49.9% → **47.9%** | 43.8% → **41.4%** | 591.1 → **383.6 µs (-35%)** | 1,825.3 → **1,134.2 µs (-38%)** |
+| `hello-algo` (`SA/64`) | 42.9% → **40.8%** | 36.7% → **34.4%** | 653.3 → **408.9 µs (-37%)** | 1,989.3 → **1,321.0 µs (-34%)** |
+| `new-api` (`SA/64`) | 45.5% → **43.8%** | 40.6% → **38.4%** | 1,552.6 → **1,179.7 µs (-24%)** | 3,040.0 → **2,127.1 µs (-30%)** |
 
 ## Tuning `sa_rate` and `isa_rate`
 
-- **Balanced default (`--sa-rate 32 --isa-rate 64`)**: ~45–52% of raw size on multi-MB corpora, fastest `locate()` and page extraction.
-- **Ultra-compact (`--sa-rate 64 --isa-rate 128`)**: ~40–46% of raw size (`36–41%` FM-Index core alone) with almost identical `count()` speed (`~3–4 µs`) and slight trade-off on `locate()`.
+- **Balanced default (`--sa-rate 32 --isa-rate 64`)**: ~45–48% of raw size on multi-MB corpora, fastest `raw_locate()` (`~33 µs` on 8.4 MiB) and page extraction.
+- **Ultra-compact (`--sa-rate 64 --isa-rate 128`)**: ~40–44% of raw size (`34–38%` FM-Index core alone) with near-identical `count()` speed (`~4–7 µs`).
 - **Tiny snippets (`< 50 KiB`)**: Fixed Huffman tree metadata dominates (e.g., `6.1 KiB` sample KB → `14.1 KiB` `.pvm`).
 
 ## Note on Exact Overlapping Counts

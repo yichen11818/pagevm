@@ -2,6 +2,20 @@
 
 All notable changes to **PageVM** are documented here.
 
+## [Unreleased]
+
+### Performance
+- **2048-bit Bidirectional SWAR `CompactBitVec`** (`PVM1` format v2): reduced superblock metadata overhead from 9.38% to 6.25%, elided superblocks completely for uniform bitvectors, and added bidirectional forward/backward `popcnt` scanning (`31 → 15` max word pops with zero extra memory) plus strict superblock table validation on load. Shrank `.pvm` size to **40.8%** of raw on `hello-algo` (`34.4%` FM-Index core) and **43.8%** on `new-api` (`38.4%` FM-Index core).
+- **Parser speedups**: cached all structural regexes via `std::sync::OnceLock`, added literal pre-checks, switched `estimate_tokens()` to direct UTF-8 byte scanning, and eliminated quadratic provisional page token scans (`push_open_page`).
+- **Single-pass `locate()` & `search_pages()`**: removed duplicate backward-search passes, combined line/col counting and UTF-8 snippet extraction into one BWT pass with `LINE_ANCHOR_STRIDE = 16` + 8 KiB minified-line guard, replaced per-document heap allocations with zero-alloc `contains_ascii_icase`, and tightened sub-token sampling caps. Cut `Store locate(10)` p50 by **24–37%** and p95 by **30–38%**.
+
+### Added
+- **Lossless `pagevm export <out_dir>`** CLI subcommand and Python `PageVM.export()` method to restore entire corpora byte-for-byte directly from compressed `.pvm` segments with path-traversal protection and SHA-256 verification.
+- **New native structural parsers**: pretty-printed JSON top-level keys, SQL DDL (`CREATE TABLE / VIEW / INDEX / FUNCTION / PROCEDURE / TRIGGER`), and JS/TS arrow function declarations.
+- **Smarter zero-vector search**: `CamelCase` / `PascalCase` identifier splitting, direct filename/path hit boosting, and parent-section multi-term aggregation when sibling subsections jointly cover a query.
+- **Highlighting & Web UI polish**: CLI colored match highlighting for `--exact` and `--regex`, Web Inspector `<mark>` snippet highlights, stacked storage breakdown bar, and `/` search shortcut.
+- **Detailed benchmark metrics**: `pagevm bench` now reports `FM-Index raw_locate(10)` (pure `SA` offsets) separately from enriched `Store locate(10)` (page + line + snippet).
+
 ## [0.1.0] - 2026-12-08
 
 ### Added

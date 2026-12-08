@@ -57,6 +57,17 @@ class TestPageVMSDK(unittest.TestCase):
         self.assertTrue(out.startswith("SUB_OK("))
         self.assertEqual(ws_llm.sub_calls, 1)
 
+        # Lossless export roundtrip straight from compressed .pvm self-index
+        restored = self.tmp / "restored"
+        exp = self.vm.export(restored)
+        self.assertEqual(exp["docs_exported"], 1)
+        self.assertEqual(exp["sha256_verified"], 1)
+        self.assertEqual(exp["sha256_mismatches"], 0)
+        self.assertEqual(
+            (restored / "spec.md").read_text(encoding="utf-8"),
+            (self.src / "spec.md").read_text(encoding="utf-8"),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
