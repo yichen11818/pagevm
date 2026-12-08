@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
@@ -12,7 +14,9 @@ use pagevm::engine::llm::{LlmClient, LlmConfig};
 use pagevm::engine::rlm::eval_script;
 use pagevm::engine::sleep::{run_sleep, SleepOptions};
 use pagevm::error::Result;
-use pagevm::mmu::{IndexOptions, VmStore};
+use pagevm::index::active_popcount_kernel;
+use pagevm::mmu::page_table::Segment;
+use pagevm::mmu::{IndexOptions, OpenOptions, VmStore};
 use pagevm::server::{http, mcp};
 
 #[derive(Parser)]
@@ -35,6 +39,16 @@ struct Cli {
     /// Emit machine-readable JSON output.
     #[arg(long, global = true)]
     json: bool,
+
+    /// Load .pvm segments via zero-copy read-only OS memory mapping (demand-paged FM-Index;
+    /// skips trailing CRC32 unless `--verify` is also set).
+    #[arg(long, global = true, env = "PAGEVM_MMAP")]
+    mmap: bool,
+
+    /// Verify trailing CRC32 checksum across every segment when opening with `--mmap`
+    /// (standard heap reads always verify CRC32).
+    #[arg(long, global = true)]
+    verify: bool,
 
     #[command(subcommand)]
     command: Commands,
@@ -243,6 +257,12 @@ fn fmt_bytes(b: u64) -> String {
 }
 
 fn run(cli: Cli) -> Result<()> {
+    let open_opts = if cli.mmap {
+        OpenOptions::mmap(cli.verify)
+    } else {
+        OpenOptions::heap()
+    };
+
     match cli.command {
         Commands::Index {
             path,
@@ -254,7 +274,8 @@ fn run(cli: Cli) -> Result<()> {
             prune,
             no_ignore,
         } => {
-            let mut store = VmStore::open_or_create(&cli.store, sa_rate, isa_rate)?;
+            let mut store =
+                VmStore::open_or_create_with_options(&cli.store, sa_rate, isa_rate, open_opts)?;
             let opts = IndexOptions {
                 sa_rate,
                 isa_rate,
@@ -303,7 +324,7 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         Commands::Remove { doc } => {
-            let mut store = VmStore::open(&cli.store)?;
+            let mut store = VmStore::open_with_options(&cli.store, open_opts)?;
             let removed = store.delete_document(&doc)?;
             if cli.json {
                 println!(
@@ -320,7 +341,7 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         Commands::Stat => {
-            let store = VmStore::open(&cli.store)?;
+            let store = VmStore::open_with_options(&cli.store, open_opts)?;
             let s = store.stats();
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&s)?);
@@ -364,7 +385,7 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         Commands::Tree { filter, depth } => {
-            let store = VmStore::open(&cli.store)?;
+            let store = VmStore::open_with_options(&cli.store, open_opts)?;
             let docs: Vec<_> = store
                 .live_docs()
                 .into_iter()
@@ -425,20 +446,42 @@ fn run(cli: Cli) -> Result<()> {
             pattern,
             ignore_case,
         } => {
-            let store = VmStore::open(&cli.store)?;
             let t0 = Instant::now();
-            let count = store.count(&pattern, ignore_case);
+            let count = if open_opts.mmap {
+                VmStore::count_fast(&cli.store, &pattern, ignore_case, open_opts)?
+            } else {
+                let store = VmStore::open_with_options(&cli.store, open_opts)?;
+                let tq = Instant::now();
+                let c = store.count(&pattern, ignore_case);
+                let us = tq.elapsed().as_micros();
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(
+                            &json!({ "pattern": pattern, "count": c, "elapsed_us": us, "mmap": false })
+                        )?
+                    );
+                } else {
+                    println!(
+                        "{} occurrences of {:?} ({} µs)",
+                        c.to_string().green().bold(),
+                        pattern,
+                        us
+                    );
+                }
+                return Ok(());
+            };
             let us = t0.elapsed().as_micros();
             if cli.json {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(
-                        &json!({ "pattern": pattern, "count": count, "elapsed_us": us })
+                        &json!({ "pattern": pattern, "count": count, "elapsed_us": us, "mmap": true, "verified_crc": open_opts.verify_crc })
                     )?
                 );
             } else {
                 println!(
-                    "{} occurrences of {:?} ({} µs)",
+                    "{} occurrences of {:?} ({} µs, mmap)",
                     count.to_string().green().bold(),
                     pattern,
                     us
@@ -453,7 +496,7 @@ fn run(cli: Cli) -> Result<()> {
             ignore_case,
             limit,
         } => {
-            let store = VmStore::open(&cli.store)?;
+            let store = VmStore::open_with_options(&cli.store, open_opts)?;
             let t0 = Instant::now();
             if next {
                 let (total, conts) = store.next_continuations(&query, 36, limit);
@@ -562,7 +605,7 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         Commands::Read { target, lines } => {
-            let store = VmStore::open(&cli.store)?;
+            let store = VmStore::open_with_options(&cli.store, open_opts)?;
             let t0 = Instant::now();
             if let Some(range) = lines {
                 let (s, e) = range
@@ -609,7 +652,7 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         Commands::Verify { quote, doc } => {
-            let store = VmStore::open(&cli.store)?;
+            let store = VmStore::open_with_options(&cli.store, open_opts)?;
             let t0 = Instant::now();
             let v = store.verify_quote(&quote, doc.as_deref());
             let us = t0.elapsed().as_micros();
@@ -644,7 +687,7 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         Commands::Links { doc } => {
-            let store = VmStore::open(&cli.store)?;
+            let store = VmStore::open_with_options(&cli.store, open_opts)?;
             let links = store.links(&doc)?;
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&links)?);
@@ -661,7 +704,7 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         Commands::Dupes { limit } => {
-            let store = VmStore::open(&cli.store)?;
+            let store = VmStore::open_with_options(&cli.store, open_opts)?;
             let dupes = store.duplicates(limit);
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&dupes)?);
@@ -687,7 +730,7 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         Commands::Eval { script } => {
-            let store = VmStore::open(&cli.store)?;
+            let store = VmStore::open_with_options(&cli.store, open_opts)?;
             let steps = eval_script(&store, &script)?;
             println!("{}", serde_json::to_string_pretty(&steps)?);
         }
@@ -699,7 +742,7 @@ fn run(cli: Cli) -> Result<()> {
             model,
             base_url,
         } => {
-            let store = VmStore::open(&cli.store)?;
+            let store = VmStore::open_with_options(&cli.store, open_opts)?;
             let mut llm_cfg = LlmConfig::from_env();
             if let Some(m) = model {
                 llm_cfg.model = m;
@@ -771,7 +814,7 @@ fn run(cli: Cli) -> Result<()> {
             consolidate,
             max_pages,
         } => {
-            let mut store = VmStore::open(&cli.store)?;
+            let mut store = VmStore::open_with_options(&cli.store, open_opts)?;
             let llm_cfg = LlmConfig::from_env();
             let client = if consolidate && llm_cfg.is_configured() {
                 Some(LlmClient::new(llm_cfg))
@@ -820,9 +863,9 @@ fn run(cli: Cli) -> Result<()> {
             watch_interval_ms,
         } => {
             let store = if watch.is_some() {
-                VmStore::open_or_create(&cli.store, 32, 64)?
+                VmStore::open_or_create_with_options(&cli.store, 32, 64, open_opts)?
             } else {
-                VmStore::open(&cli.store)?
+                VmStore::open_with_options(&cli.store, open_opts)?
             };
             mcp::run_stdio_server_with_watch(
                 store,
@@ -839,9 +882,9 @@ fn run(cli: Cli) -> Result<()> {
             watch_interval_ms,
         } => {
             let store = if watch.is_some() {
-                VmStore::open_or_create(&cli.store, 32, 64)?
+                VmStore::open_or_create_with_options(&cli.store, 32, 64, open_opts)?
             } else {
-                VmStore::open(&cli.store)?
+                VmStore::open_with_options(&cli.store, open_opts)?
             };
             http::run_http_server_with_watch(
                 store,
@@ -853,7 +896,7 @@ fn run(cli: Cli) -> Result<()> {
             )?;
         }
         Commands::Export { out_dir, no_verify } => {
-            let store = VmStore::open(&cli.store)?;
+            let store = VmStore::open_with_options(&cli.store, open_opts)?;
             let rep = store.export_all(&out_dir, !no_verify)?;
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&rep)?);
@@ -893,6 +936,7 @@ fn run(cli: Cli) -> Result<()> {
                 queries,
                 max_segment_mb,
                 no_dupes,
+                cli.mmap,
                 cli.json,
             )?;
         }
@@ -928,6 +972,7 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
     sorted[idx.min(sorted.len() - 1)]
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_benchmark(
     path: &Path,
     sa_rate: u32,
@@ -935,6 +980,7 @@ fn run_benchmark(
     num_queries: usize,
     max_segment_mb: usize,
     no_dupes: bool,
+    query_via_mmap: bool,
     as_json: bool,
 ) -> Result<()> {
     let tmp_dir = std::env::temp_dir().join(format!("pagevm_bench_{}", process::id()));
@@ -957,10 +1003,40 @@ fn run_benchmark(
         0.0
     };
 
-    // Reload from disk to measure cold load time + verify CRC32.
+    let seg_names = store.manifest().segments.clone();
+    drop(store);
+
+    // Reload from disk to measure heap+CRC32 load, full mmap load, mmap+CRC32, and FM-only mmap.
     let t_load = Instant::now();
-    let store = VmStore::open(&tmp_dir)?;
+    let heap_store = VmStore::open(&tmp_dir)?;
     let reload_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+
+    let t_mmap_v = Instant::now();
+    let mmap_v_store = VmStore::open_mmap(&tmp_dir, true)?;
+    let mmap_verify_load_ms = t_mmap_v.elapsed().as_secs_f64() * 1000.0;
+    drop(mmap_v_store);
+
+    let t_mmap_fm = Instant::now();
+    let mut fm_only_tmp = Vec::with_capacity(seg_names.len());
+    for seg_name in &seg_names {
+        fm_only_tmp.push(Segment::open_mmap_fm_only(&tmp_dir.join(seg_name), false)?);
+    }
+    let mmap_fm_only_ms = t_mmap_fm.elapsed().as_secs_f64() * 1000.0;
+    drop(fm_only_tmp);
+
+    let t_mmap = Instant::now();
+    let mmap_store = VmStore::open_mmap(&tmp_dir, false)?;
+    let mmap_load_ms = t_mmap.elapsed().as_secs_f64() * 1000.0;
+    let mmap_zero_copy = mmap_store.is_mmap_backed();
+
+    let store = if query_via_mmap {
+        drop(heap_store);
+        mmap_store
+    } else {
+        drop(mmap_store);
+        heap_store
+    };
+    let popcount_kernel = active_popcount_kernel();
 
     // Reconstruct every doc and build concatenated raw buffer for apples-to-apples linear scan comparison
     // + 100% lossless SHA-256 verification.
@@ -1080,7 +1156,13 @@ fn run_benchmark(
         "build_ms": rep.elapsed_ms,
         "build_throughput_mib_s": throughput_mb_s,
         "build_phases_ms": rep.timings,
+        "popcount_kernel": popcount_kernel,
+        "query_mode": if query_via_mmap { "mmap" } else { "heap" },
+        "mmap_zero_copy": mmap_zero_copy,
         "cold_load_ms": reload_ms,
+        "mmap_load_ms": mmap_load_ms,
+        "mmap_verify_load_ms": mmap_verify_load_ms,
+        "mmap_fm_only_ms": mmap_fm_only_ms,
         "lossless_verified_docs": lossless_ok,
         "lossless_failed_docs": lossless_fail,
         "queries_tested": queries.len(),
@@ -1100,6 +1182,7 @@ fn run_benchmark(
         }
     });
 
+    drop(store);
     let _ = fs::remove_dir_all(&tmp_dir);
 
     if as_json {
@@ -1135,7 +1218,15 @@ fn run_benchmark(
             t.write_ms,
             phase_note
         );
-        println!("  Cold load + CRC32 : {:.1} ms", reload_ms);
+        println!(
+            "  Cold load (heap)  : {:.1} ms (+ CRC32) | mmap {:.1} ms (fm-only {:.1} ms, +CRC {:.1} ms, zero-copy: {})",
+            reload_ms, mmap_load_ms, mmap_fm_only_ms, mmap_verify_load_ms, mmap_zero_copy
+        );
+        println!(
+            "  Popcount kernel   : {} (queries run on {})",
+            popcount_kernel,
+            if query_via_mmap { "mmap" } else { "heap" }
+        );
         println!(
             "  Lossless SHA-256  : {}/{} verified (0 raw text stored!)",
             lossless_ok,

@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
+use std::path::Path;
 
 use crc32fast::Hasher as Crc32;
 use flate2::read::GzDecoder;
@@ -8,10 +9,16 @@ use flate2::Compression;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{PageVmError, Result};
-use crate::index::{FmIndex, RepeatedBlock};
+use crate::index::mmap::align_up_8;
+use crate::index::{FmIndex, MmapRegion, RepeatedBlock};
 
 pub const PVM_MAGIC: &[u8; 4] = b"PVM1";
-pub const PVM_VERSION: u32 = 3;
+/// Current `.pvm` binary format version (v4: 8-byte-aligned FM-Index tables for zero-copy `mmap`).
+pub const PVM_VERSION: u32 = 4;
+/// Legacy `.pvm` binary format version still supported transparently for read & mmap open.
+pub const PVM_VERSION_V3: u32 = 3;
+/// Header flag bit indicating the FM-Index starts on an 8-byte boundary with aligned sub-tables.
+pub const PVM_FLAG_ALIGNED_FM: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -235,13 +242,31 @@ impl Segment {
         }
     }
 
-    /// Serialize this segment into the checksummed `.pvm` binary format (v3).
-    /// Uses compact LEB128 varint + delta-encoded Page Table binary codec (no JSON overhead,
-    /// zero duplicate `page.addr` / `children` / `source_doc` strings) wrapped in fast gzip.
+    /// Serialize this segment into the checksummed `.pvm` binary format (v4).
+    /// Uses compact LEB128 varint + delta-encoded Page Table binary codec wrapped in fast gzip,
+    /// followed by 0..7 zero padding bytes and an 8-byte-aligned FM-Index section for zero-copy `mmap`.
     pub fn write_pvm<W: Write>(
         meta: &SegmentMeta,
         fm: &FmIndex,
         out: &mut W,
+    ) -> Result<(u64, u64, u64)> {
+        Self::write_pvm_versioned(meta, fm, out, true)
+    }
+
+    /// Serialize in legacy unaligned `PVM1` v3 layout (retained for backward-compatibility tests).
+    pub fn write_pvm_v3<W: Write>(
+        meta: &SegmentMeta,
+        fm: &FmIndex,
+        out: &mut W,
+    ) -> Result<(u64, u64, u64)> {
+        Self::write_pvm_versioned(meta, fm, out, false)
+    }
+
+    fn write_pvm_versioned<W: Write>(
+        meta: &SegmentMeta,
+        fm: &FmIndex,
+        out: &mut W,
+        aligned_v4: bool,
     ) -> Result<(u64, u64, u64)> {
         let mut raw_meta = Vec::with_capacity(meta.docs.len() * 128 + 64);
         encode_meta_bin(meta, &mut raw_meta);
@@ -251,82 +276,141 @@ impl Segment {
         let meta_blob = gz.finish()?;
         drop(raw_meta);
 
-        let mut fm_blob = Vec::with_capacity(fm.size_breakdown().total_bytes + 32);
-        fm.write_to(&mut fm_blob)?;
+        let pad_len = if aligned_v4 {
+            align_up_8(44 + meta_blob.len()) - (44 + meta_blob.len())
+        } else {
+            0
+        };
+        let pad_bytes = [0u8; 8];
+
+        let est_fm = if aligned_v4 {
+            fm.aligned_size_breakdown().total_bytes
+        } else {
+            fm.size_breakdown().total_bytes
+        };
+        let mut fm_blob = Vec::with_capacity(est_fm + 32);
+        if aligned_v4 {
+            fm.write_aligned_to(&mut fm_blob)?;
+        } else {
+            fm.write_to(&mut fm_blob)?;
+        }
+
+        let version = if aligned_v4 {
+            PVM_VERSION
+        } else {
+            PVM_VERSION_V3
+        };
+        let flags = if aligned_v4 { PVM_FLAG_ALIGNED_FM } else { 0 };
 
         let mut hdr = [0u8; 44];
         hdr[0..4].copy_from_slice(PVM_MAGIC);
-        hdr[4..8].copy_from_slice(&PVM_VERSION.to_le_bytes());
-        hdr[8..12].copy_from_slice(&0u32.to_le_bytes()); // flags
+        hdr[4..8].copy_from_slice(&version.to_le_bytes());
+        hdr[8..12].copy_from_slice(&flags.to_le_bytes());
         hdr[12..20].copy_from_slice(&meta.segment_id.to_le_bytes());
         hdr[20..28].copy_from_slice(&meta.raw_bytes.to_le_bytes());
         hdr[28..36].copy_from_slice(&(meta_blob.len() as u64).to_le_bytes());
         hdr[36..44].copy_from_slice(&(fm_blob.len() as u64).to_le_bytes());
 
-        // Stream header + meta + fm directly without allocating a duplicate combined buffer.
+        // Stream header + meta + pad + fm directly without allocating a duplicate combined buffer.
         let mut hasher = Crc32::new();
         hasher.update(&hdr);
         hasher.update(&meta_blob);
+        if pad_len > 0 {
+            hasher.update(&pad_bytes[..pad_len]);
+        }
         hasher.update(&fm_blob);
         let crc = hasher.finalize();
 
         out.write_all(&hdr)?;
         out.write_all(&meta_blob)?;
+        if pad_len > 0 {
+            out.write_all(&pad_bytes[..pad_len])?;
+        }
         out.write_all(&fm_blob)?;
         out.write_all(&crc.to_le_bytes())?;
 
-        let total = (44 + meta_blob.len() + fm_blob.len() + 4) as u64;
+        let total = (44 + meta_blob.len() + pad_len + fm_blob.len() + 4) as u64;
         Ok((total, meta_blob.len() as u64, fm_blob.len() as u64))
     }
 
-    /// Read and CRC-verify a `.pvm` binary segment (v3).
-    pub fn read_pvm<R: Read>(mut reader: R) -> Result<Self> {
-        let mut buf = Vec::new();
-        reader.read_to_end(&mut buf)?;
+    fn parse_header_layout(
+        buf: &[u8],
+        verify_crc: bool,
+    ) -> Result<(usize, usize, usize, usize, bool)> {
         if buf.len() < 48 {
             return Err(PageVmError::Format(
                 "file too short to be a valid .pvm segment".into(),
             ));
         }
         let body_len = buf.len() - 4;
-        let expected_crc = u32::from_le_bytes(buf[body_len..].try_into().unwrap());
-        let mut hasher = Crc32::new();
-        hasher.update(&buf[..body_len]);
-        let actual_crc = hasher.finalize();
-        if expected_crc != actual_crc {
-            return Err(PageVmError::ChecksumMismatch {
-                expected: expected_crc,
-                actual: actual_crc,
-            });
+        if verify_crc {
+            let expected_crc = u32::from_le_bytes(buf[body_len..].try_into().unwrap());
+            let mut hasher = Crc32::new();
+            hasher.update(&buf[..body_len]);
+            let actual_crc = hasher.finalize();
+            if expected_crc != actual_crc {
+                return Err(PageVmError::ChecksumMismatch {
+                    expected: expected_crc,
+                    actual: actual_crc,
+                });
+            }
         }
-
         if &buf[0..4] != PVM_MAGIC {
             return Err(PageVmError::Format(
                 "invalid magic bytes (expected PVM1)".into(),
             ));
         }
         let version = u32::from_le_bytes(buf[4..8].try_into().unwrap());
-        if version != PVM_VERSION {
-            return Err(PageVmError::Format(format!(
-                "unsupported .pvm version {version} (expected {PVM_VERSION}; re-index to upgrade)"
-            )));
-        }
+        let flags = u32::from_le_bytes(buf[8..12].try_into().unwrap());
+        let aligned = match version {
+            PVM_VERSION_V3 => false,
+            PVM_VERSION => (flags & PVM_FLAG_ALIGNED_FM) != 0,
+            _ => {
+                return Err(PageVmError::Format(format!(
+                    "unsupported .pvm version {version} (expected {PVM_VERSION_V3} or {PVM_VERSION}; re-index to upgrade)"
+                )));
+            }
+        };
         let meta_len = u64::from_le_bytes(buf[28..36].try_into().unwrap()) as usize;
         let fm_len = u64::from_le_bytes(buf[36..44].try_into().unwrap()) as usize;
         let meta_start = 44usize;
-        let fm_start = meta_start.saturating_add(meta_len);
-        let fm_end = fm_start.saturating_add(fm_len);
+        let meta_end = meta_start
+            .checked_add(meta_len)
+            .ok_or_else(|| PageVmError::Format("meta length overflow in .pvm header".into()))?;
+        let fm_start = if aligned {
+            align_up_8(meta_end)
+        } else {
+            meta_end
+        };
+        let fm_end = fm_start
+            .checked_add(fm_len)
+            .ok_or_else(|| PageVmError::Format("FM length overflow in .pvm header".into()))?;
         if fm_end > body_len {
             return Err(PageVmError::Format("truncated .pvm payload".into()));
         }
+        Ok((meta_start, meta_end, fm_start, fm_end, aligned))
+    }
 
-        let mut gz = GzDecoder::new(&buf[meta_start..fm_start]);
+    /// Read and CRC-verify a `.pvm` binary segment (supports both `PVM1` v3 and v4).
+    pub fn read_pvm<R: Read>(mut reader: R) -> Result<Self> {
+        let mut buf = Vec::new();
+        reader.read_to_end(&mut buf)?;
+        let (meta_start, meta_end, fm_start, fm_end, aligned) =
+            Self::parse_header_layout(&buf, true)?;
+        let meta_len = meta_end - meta_start;
+        let fm_len = fm_end - fm_start;
+
+        let mut gz = GzDecoder::new(&buf[meta_start..meta_end]);
         let mut raw_meta = Vec::with_capacity(meta_len.saturating_mul(3));
         gz.read_to_end(&mut raw_meta)?;
         let meta = decode_meta_bin(&raw_meta)?;
 
         let mut fm_slice = &buf[fm_start..fm_end];
-        let fm = FmIndex::read_from(&mut fm_slice)?;
+        let fm = if aligned {
+            FmIndex::read_aligned_from(&mut fm_slice)?
+        } else {
+            FmIndex::read_from(&mut fm_slice)?
+        };
 
         Ok(Self {
             meta,
@@ -335,6 +419,44 @@ impl Segment {
             meta_compressed_bytes: meta_len as u64,
             fm_serialized_bytes: fm_len as u64,
         })
+    }
+
+    /// Open a `.pvm` segment via read-only OS `mmap`.
+    /// On `PVM1` v4 files (little-endian), `FmIndex` superblocks, bitvector payloads, and sampled
+    /// SA/ISA word arrays are borrowed zero-copy directly from OS page cache with full structural
+    /// validation. Trailing CRC32 verification is controlled by `verify_crc`.
+    /// Legacy `PVM1` v3 files are opened seamlessly via safe unaligned copy fallback.
+    pub fn open_mmap(path: &Path, verify_crc: bool) -> Result<Self> {
+        let region = MmapRegion::open(path)?;
+        let bytes = region.as_bytes();
+        let (meta_start, meta_end, fm_start, fm_end, aligned) =
+            Self::parse_header_layout(bytes, verify_crc)?;
+        let meta_len = meta_end - meta_start;
+        let fm_len = fm_end - fm_start;
+
+        let mut gz = GzDecoder::new(&bytes[meta_start..meta_end]);
+        let mut raw_meta = Vec::with_capacity(meta_len.saturating_mul(3));
+        gz.read_to_end(&mut raw_meta)?;
+        let meta = decode_meta_bin(&raw_meta)?;
+
+        let fm = FmIndex::from_mmap(&region, fm_start, fm_end, aligned)?;
+
+        Ok(Self {
+            meta,
+            fm,
+            file_bytes: bytes.len() as u64,
+            meta_compressed_bytes: meta_len as u64,
+            fm_serialized_bytes: fm_len as u64,
+        })
+    }
+
+    /// Map ONLY the `FmIndex` section of a `.pvm` file, skipping Page Table gzip decompression.
+    /// Ideal for zero-tombstone single-shot `count()` queries.
+    pub fn open_mmap_fm_only(path: &Path, verify_crc: bool) -> Result<FmIndex> {
+        let region = MmapRegion::open(path)?;
+        let bytes = region.as_bytes();
+        let (_, _, fm_start, fm_end, aligned) = Self::parse_header_layout(bytes, verify_crc)?;
+        FmIndex::from_mmap(&region, fm_start, fm_end, aligned)
     }
 }
 

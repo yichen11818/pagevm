@@ -1,10 +1,12 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
+use std::sync::Arc;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{PageVmError, Result};
+use crate::index::mmap::MmapRegion;
 use crate::index::packed::PackedInts;
 use crate::index::sais::{build_lcp_kasai, build_suffix_array};
 use crate::index::wavelet::{HuffmanWaveletTree, ALPHABET_SIZE};
@@ -602,6 +604,13 @@ impl FmIndex {
         (total, ranked)
     }
 
+    /// Whether any non-empty bitvector or sampled array in this index is zero-copy `mmap`-backed.
+    pub fn is_mmap_backed(&self) -> bool {
+        self.wavelet.is_mmap_backed()
+            || self.sampled_sa.is_mmap_backed()
+            || self.sampled_isa.is_mmap_backed()
+    }
+
     pub fn size_breakdown(&self) -> FmSizeBreakdown {
         let wavelet_bytes = self.wavelet.byte_size();
         let sampled_sa_bytes = self.sampled_sa.byte_size();
@@ -616,20 +625,57 @@ impl FmIndex {
         }
     }
 
+    /// Serialized footprint using 8-byte-aligned headers (`PVM1` v4).
+    pub fn aligned_size_breakdown(&self) -> FmSizeBreakdown {
+        let wavelet_bytes = self.wavelet.aligned_byte_size();
+        let sampled_sa_bytes = self.sampled_sa.aligned_byte_size();
+        let sampled_isa_bytes = self.sampled_isa.aligned_byte_size();
+        let header_bytes = 12 + (ALPHABET_SIZE + 1) * 4; // 1048 bytes (multiple of 8)
+        FmSizeBreakdown {
+            wavelet_bytes,
+            sampled_sa_bytes,
+            sampled_isa_bytes,
+            header_bytes,
+            total_bytes: header_bytes + wavelet_bytes + sampled_sa_bytes + sampled_isa_bytes,
+        }
+    }
+
     pub fn write_to<W: Write>(&self, w: &mut W) -> Result<()> {
+        self.write_with_alignment(w, false)
+    }
+
+    pub(crate) fn write_aligned_to<W: Write>(&self, w: &mut W) -> Result<()> {
+        self.write_with_alignment(w, true)
+    }
+
+    fn write_with_alignment<W: Write>(&self, w: &mut W, aligned: bool) -> Result<()> {
         w.write_all(&self.total_len.to_le_bytes())?;
         w.write_all(&self.sa_rate.to_le_bytes())?;
         w.write_all(&self.isa_rate.to_le_bytes())?;
         for &c in &self.c_table {
             w.write_all(&c.to_le_bytes())?;
         }
-        self.wavelet.write_to(w)?;
-        self.sampled_sa.write_to(w)?;
-        self.sampled_isa.write_to(w)?;
+        if aligned {
+            self.wavelet.write_aligned_to(w)?;
+            self.sampled_sa.write_aligned_to(w)?;
+            self.sampled_isa.write_aligned_to(w)?;
+        } else {
+            self.wavelet.write_to(w)?;
+            self.sampled_sa.write_to(w)?;
+            self.sampled_isa.write_to(w)?;
+        }
         Ok(())
     }
 
     pub fn read_from<R: Read>(r: &mut R) -> Result<Self> {
+        Self::read_with_alignment(r, false)
+    }
+
+    pub(crate) fn read_aligned_from<R: Read>(r: &mut R) -> Result<Self> {
+        Self::read_with_alignment(r, true)
+    }
+
+    fn read_with_alignment<R: Read>(r: &mut R, aligned: bool) -> Result<Self> {
         let mut hdr = [0u8; 12];
         r.read_exact(&mut hdr)?;
         let total_len = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
@@ -650,9 +696,69 @@ impl FmIndex {
             c_table[i] = u32::from_le_bytes(chunk.try_into().unwrap());
         }
 
-        let wavelet = HuffmanWaveletTree::read_from(r)?;
-        let sampled_sa = PackedInts::read_from(r)?;
-        let sampled_isa = PackedInts::read_from(r)?;
+        let (wavelet, sampled_sa, sampled_isa) = if aligned {
+            (
+                HuffmanWaveletTree::read_aligned_from(r)?,
+                PackedInts::read_aligned_from(r)?,
+                PackedInts::read_aligned_from(r)?,
+            )
+        } else {
+            (
+                HuffmanWaveletTree::read_from(r)?,
+                PackedInts::read_from(r)?,
+                PackedInts::read_from(r)?,
+            )
+        };
+
+        Ok(Self {
+            total_len,
+            sa_rate,
+            isa_rate,
+            c_table,
+            wavelet,
+            sampled_sa,
+            sampled_isa,
+        })
+    }
+
+    /// Load an `FmIndex` directly from an `MmapRegion` byte range `[fm_start, fm_end)`.
+    /// When `aligned` (`PVM1` v4) on little-endian targets, `CompactBitVec` superblocks/payloads
+    /// and sampled SA/ISA word arrays are borrowed zero-copy straight from OS page cache while
+    /// keeping strict header, tag (`0b11` rejected), payload continuity, and rank monotonicity checks.
+    pub(crate) fn from_mmap(
+        region: &Arc<MmapRegion>,
+        fm_start: usize,
+        fm_end: usize,
+        aligned: bool,
+    ) -> Result<Self> {
+        let bytes = region.as_bytes();
+        let header_bytes = 12 + (ALPHABET_SIZE + 1) * 4;
+        let hdr_end = fm_start
+            .checked_add(header_bytes)
+            .ok_or_else(|| PageVmError::Format("FM header offset overflow".into()))?;
+        if fm_end > bytes.len() || hdr_end > fm_end {
+            return Err(PageVmError::Format("truncated FM-Index mmap header".into()));
+        }
+        let total_len = u32::from_le_bytes(bytes[fm_start..fm_start + 4].try_into().unwrap());
+        let sa_rate = u32::from_le_bytes(bytes[fm_start + 4..fm_start + 8].try_into().unwrap());
+        let isa_rate = u32::from_le_bytes(bytes[fm_start + 8..fm_start + 12].try_into().unwrap());
+        if sa_rate == 0
+            || !sa_rate.is_power_of_two()
+            || isa_rate == 0
+            || !isa_rate.is_power_of_two()
+        {
+            return Err(PageVmError::Format("invalid SA/ISA sample rate".into()));
+        }
+
+        let mut c_table = [0u32; ALPHABET_SIZE + 1];
+        for (i, chunk) in bytes[fm_start + 12..hdr_end].chunks_exact(4).enumerate() {
+            c_table[i] = u32::from_le_bytes(chunk.try_into().unwrap());
+        }
+
+        let mut cursor = hdr_end;
+        let wavelet = HuffmanWaveletTree::from_mmap(region, &mut cursor, fm_end, aligned)?;
+        let sampled_sa = PackedInts::from_mmap(region, &mut cursor, fm_end, aligned)?;
+        let sampled_isa = PackedInts::from_mmap(region, &mut cursor, fm_end, aligned)?;
 
         Ok(Self {
             total_len,

@@ -300,3 +300,79 @@ pub fn backward_search(pattern: &[u8]) -> (u32, u32) {
         corpus.as_bytes()
     );
 }
+
+#[test]
+fn test_simd_popcount_slice_parity_and_batch_boundaries() {
+    use pagevm::index::bitvec::{active_popcount_kernel, popcount_slice, popcount_slice_scalar};
+
+    let kernel = active_popcount_kernel();
+    assert!(
+        matches!(kernel, "avx2+popcnt" | "popcnt" | "neon" | "scalar"),
+        "unexpected popcount kernel: {kernel}"
+    );
+
+    let mut rng = Rng(0x0123_4567_89AB_CDEF);
+    // Cover tiny tails, SIMD vector sizes (2, 4, 8), superblock max (15, 31, 32),
+    // and multi-batch accumulator rollovers (62, 64, 124, 128, 248, 300).
+    let mut lengths: Vec<usize> = (0..=40).collect();
+    lengths.extend_from_slice(&[
+        61, 62, 63, 64, 65, 123, 124, 125, 127, 128, 247, 248, 249, 300,
+    ]);
+
+    for &n in &lengths {
+        let patterns: [Vec<u64>; 4] = [
+            vec![0u64; n],
+            vec![u64::MAX; n],
+            vec![0x5555_AAAA_3333_CCCC; n],
+            (0..n).map(|_| rng.next()).collect(),
+        ];
+        for words in &patterns {
+            let expected = popcount_slice_scalar(words);
+            assert_eq!(popcount_slice(words), expected, "dispatch mismatch len={n}");
+            #[cfg(target_arch = "x86_64")]
+            {
+                if let Some(got) = pagevm::index::bitvec::popcount_slice_avx2_if_supported(words) {
+                    assert_eq!(got, expected, "avx2 mismatch len={n}");
+                }
+                if let Some(got) = pagevm::index::bitvec::popcount_slice_popcnt_if_supported(words)
+                {
+                    assert_eq!(got, expected, "popcnt mismatch len={n}");
+                }
+            }
+        }
+    }
+
+    // Verify rank1 (SIMD dispatched) matches rank1_scalar on every position of dense 2048-bit blocks
+    // (forces raw_words >= 8 inside prefix_before_word in both forward and backward directions).
+    let n_bits: usize = 6144 + 77;
+    let dense: Vec<u64> = (0..n_bits.div_ceil(64))
+        .map(|_| {
+            let v = rng.next();
+            if v == 0 || v == u64::MAX {
+                0xA5A5_5A5A_F00F_0FF0
+            } else {
+                v
+            }
+        })
+        .collect();
+    let bv = CompactBitVec::from_words(n_bits, &dense);
+    for pos in 0..=n_bits as u32 {
+        assert_eq!(
+            bv.rank1(pos),
+            bv.rank1_scalar(pos),
+            "rank1 SIMD vs scalar mismatch at pos={pos}"
+        );
+    }
+}
+
+#[test]
+fn test_packed_ints_rejects_truncated_word_count() {
+    let vals: Vec<u32> = (0..100).map(|i| i * 17).collect();
+    let p = PackedInts::from_slice(&vals);
+    let mut raw = Vec::new();
+    p.write_to(&mut raw).unwrap();
+    // Corrupt num_words (bytes 5..9) to 1 while len=100, width>0.
+    raw[5..9].copy_from_slice(&1u32.to_le_bytes());
+    let err = PackedInts::read_from(&mut raw.as_slice());
+    assert!(err.is_err(), "expected truncated packed array rejection");
+}

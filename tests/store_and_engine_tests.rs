@@ -546,3 +546,161 @@ fn test_bidirectional_line_anchors_exact_line_and_col() {
 
     let _ = fs::remove_dir_all(&store_dir);
 }
+
+#[test]
+fn test_mmap_zero_copy_v4_compat_v3_verify_and_compact() {
+    use pagevm::error::PageVmError;
+    use pagevm::mmu::page_table::Segment;
+    use pagevm::mmu::OpenOptions;
+
+    let src = temp_dir("mmap_src");
+    let store_dir = temp_dir("mmap_store");
+    let export_dir = temp_dir("mmap_export");
+
+    let doc_a = format!(
+        "# Alpha\n\n## Core\n{}ERR_MMAP_9001 快速排序为什么快\n",
+        "virtual memory paging over compressed fm-index self-index\n".repeat(45)
+    );
+    let doc_b = format!(
+        "pub fn verify_mmap() -> usize {{\n    // {}\n    42\n}}\n",
+        "rust_zero_copy_marker ".repeat(60)
+    );
+    fs::write(src.join("alpha.md"), &doc_a).unwrap();
+    fs::write(src.join("beta.rs"), &doc_b).unwrap();
+
+    let mut store = VmStore::open_or_create(&store_dir, 16, 32).unwrap();
+    let opts = IndexOptions {
+        sa_rate: 16,
+        isa_rate: 32,
+        max_segment_bytes: 1500, // force 2 segments
+        detect_dupes_min_len: None,
+        ..IndexOptions::default()
+    };
+    let rep = store.index_path(&src, &opts).unwrap();
+    assert_eq!(rep.added, 2);
+    let seg_file = store_dir.join(&store.manifest().segments[0]);
+    drop(store);
+
+    // 1. Open via zero-copy mmap (no CRC) and verify exact query + lossless export parity.
+    let mm = VmStore::open_mmap(&store_dir, false).unwrap();
+    #[cfg(target_endian = "little")]
+    assert!(
+        mm.is_mmap_backed(),
+        "PVM1 v4 segment should be zero-copy mmap-backed on little-endian hosts"
+    );
+    assert_eq!(mm.count("ERR_MMAP_9001", false), 1);
+    assert_eq!(mm.count("快速排序为什么快", false), 1);
+    assert_eq!(mm.count("rust_zero_copy_marker", false), 60);
+    assert_eq!(mm.read_doc("alpha.md").unwrap(), doc_a);
+    assert_eq!(mm.read_doc("beta.rs").unwrap(), doc_b);
+    let exp = mm.export_all(&export_dir, true).unwrap();
+    assert_eq!(exp.sha256_verified, 2);
+    assert_eq!(exp.sha256_mismatches, 0);
+    drop(mm);
+
+    // 2. Fast FM-only count path matches both without and with tombstones.
+    assert_eq!(
+        VmStore::count_fast(&store_dir, "ERR_MMAP_9001", false, OpenOptions::mmap(false)).unwrap(),
+        1
+    );
+    assert_eq!(
+        VmStore::count_fast(&store_dir, "err_mmap_9001", true, OpenOptions::mmap(true)).unwrap(),
+        1
+    );
+
+    // 3. Legacy PVM1 v3 file reads cleanly via BOTH read_pvm and open_mmap (unaligned fallback).
+    let heap_seg = Segment::read_pvm(fs::File::open(&seg_file).unwrap()).unwrap();
+    let v3_path = store_dir.join("legacy_v3.pvm");
+    {
+        let mut f = fs::File::create(&v3_path).unwrap();
+        Segment::write_pvm_v3(&heap_seg.meta, &heap_seg.fm, &mut f).unwrap();
+    }
+    let v3_heap = Segment::read_pvm(fs::File::open(&v3_path).unwrap()).unwrap();
+    let v3_mm = Segment::open_mmap(&v3_path, true).unwrap();
+    assert_eq!(v3_heap.fm.total_len(), v3_mm.fm.total_len());
+    assert_eq!(
+        v3_heap.fm.extract_range(0, heap_seg.meta.docs[0].byte_len),
+        v3_mm.fm.extract_range(0, heap_seg.meta.docs[0].byte_len)
+    );
+    drop(v3_mm);
+    fs::remove_file(&v3_path).unwrap();
+
+    // 4. Optional trailing CRC32 catches bit flips when verify_crc=true.
+    let corrupt_path = store_dir.join("corrupt_crc.pvm");
+    let mut raw = fs::read(&seg_file).unwrap();
+    let last_body = raw.len() - 5;
+    raw[last_body] ^= 0x01;
+    fs::write(&corrupt_path, &raw).unwrap();
+    let err = Segment::open_mmap(&corrupt_path, true).unwrap_err();
+    assert!(matches!(err, PageVmError::ChecksumMismatch { .. }));
+    fs::remove_file(&corrupt_path).unwrap();
+
+    // 5. Compact on an mmap-opened store unmaps old segments before deleting files (Windows safe).
+    let mut mm_mut = VmStore::open_mmap(&store_dir, true).unwrap();
+    let old_names = mm_mut.manifest().segments.clone();
+    mm_mut.delete_document("beta.rs").unwrap();
+    assert_eq!(
+        VmStore::count_fast(
+            &store_dir,
+            "rust_zero_copy_marker",
+            false,
+            OpenOptions::mmap(false)
+        )
+        .unwrap(),
+        0
+    );
+    mm_mut.compact(120).unwrap();
+    assert_eq!(mm_mut.stats().segment_count, 1);
+    assert_eq!(mm_mut.read_doc("alpha.md").unwrap(), doc_a);
+    for old in &old_names {
+        assert!(
+            !store_dir.join(old).exists(),
+            "old mmap segment {old} should be unmapped and removed on compact"
+        );
+    }
+    drop(mm_mut);
+
+    let _ = fs::remove_dir_all(&src);
+    let _ = fs::remove_dir_all(&store_dir);
+    let _ = fs::remove_dir_all(&export_dir);
+}
+
+#[test]
+fn test_mmap_rejects_corrupt_bitvec_tag_0b11() {
+    use pagevm::mmu::page_table::{Segment, PVM_MAGIC};
+
+    let dir = temp_dir("mmap_bad_tag");
+    let mut store = VmStore::open_or_create(&dir, 16, 32).unwrap();
+    let doc = "alpha beta gamma delta epsilon zeta eta theta ".repeat(120);
+    store.upsert_document("d.txt", doc.as_bytes()).unwrap();
+    let seg_path = dir.join(&store.manifest().segments[0]);
+    drop(store);
+
+    let mut raw = fs::read(&seg_path).unwrap();
+    assert_eq!(&raw[0..4], PVM_MAGIC);
+    let meta_len = u64::from_le_bytes(raw[28..36].try_into().unwrap()) as usize;
+    let fm_start = (44 + meta_len + 7) & !7;
+    // FM hdr (12 + 259*4 = 1048) + WT hdr (8) + first node hdr (8) + bitvec hdr (16) = +1080
+    // Walk nodes until we find a non-uniform node (num_sb > 0), then corrupt its first tag to 0b11.
+    let mut cur = fm_start + 12 + 259 * 4 + 8;
+    let mut corrupted = false;
+    while cur + 24 < raw.len() - 4 {
+        let num_sb = u32::from_le_bytes(raw[cur + 16..cur + 20].try_into().unwrap()) as usize;
+        let num_p = u32::from_le_bytes(raw[cur + 20..cur + 24].try_into().unwrap()) as usize;
+        if num_sb > 0 {
+            // SuperBlock layout: rank_base(4) + payload_base(4) + tags(8)
+            raw[cur + 24 + 8] |= 0x03; // inject illegal 0b11 tag
+            corrupted = true;
+            break;
+        }
+        cur += 24 + num_p * 8;
+    }
+    assert!(corrupted, "expected at least one non-uniform wavelet node");
+    let bad_path = dir.join("bad_tag.pvm");
+    fs::write(&bad_path, &raw).unwrap();
+    // Even with verify_crc=false, strict structural validation MUST reject 0b11 tag!
+    let res = Segment::open_mmap(&bad_path, false);
+    assert!(res.is_err(), "expected 0b11 tag rejection in mmap open");
+
+    let _ = fs::remove_dir_all(&dir);
+}

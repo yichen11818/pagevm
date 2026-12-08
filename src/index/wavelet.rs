@@ -1,9 +1,11 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::io::{Read, Write};
+use std::sync::Arc;
 
 use crate::error::{PageVmError, Result};
 use crate::index::bitvec::CompactBitVec;
+use crate::index::mmap::MmapRegion;
 
 pub const ALPHABET_SIZE: usize = 258; // 0 = SENTINEL, 1..=256 = raw bytes, 257 = DOC_SEP
 const LEAF_FLAG: u16 = 0x8000;
@@ -297,6 +299,8 @@ impl HuffmanWaveletTree {
     }
 
     /// Count occurrences of `sym` in `bwt[0..pos)`.
+    /// On `x86_64`, dispatches once per root-to-leaf walk into a `#[target_feature]` inner loop
+    /// so every wavelet level compiles with native `popcnt`/`avx2` and zero cross-ABI call overhead.
     #[inline]
     pub fn rank(&self, sym: u16, mut pos: u32) -> u32 {
         if pos == 0 || !self.contains_symbol(sym) {
@@ -311,6 +315,19 @@ impl HuffmanWaveletTree {
             };
         }
         let (code, depth) = unsafe { *self.codes.get_unchecked(sym as usize) };
+        #[cfg(target_arch = "x86_64")]
+        {
+            use crate::index::bitvec::simd_x86;
+            match simd_x86::mode() {
+                simd_x86::MODE_AVX2 => {
+                    return unsafe { self.rank_walk_avx2(code, depth, pos) };
+                }
+                simd_x86::MODE_POPCNT => {
+                    return unsafe { self.rank_walk_popcnt(code, depth, pos) };
+                }
+                _ => {}
+            }
+        }
         let mut cur = self.root;
         for d in 0..depth {
             let node = unsafe { self.nodes.get_unchecked(cur as usize) };
@@ -328,14 +345,105 @@ impl HuffmanWaveletTree {
         pos
     }
 
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2", enable = "popcnt")]
+    unsafe fn rank_walk_avx2(&self, code: u64, depth: u8, mut pos: u32) -> u32 {
+        let mut cur = self.root;
+        for d in 0..depth {
+            let node = self.nodes.get_unchecked(cur as usize);
+            let r1 = node.bits.rank1_in_avx2(pos);
+            if ((code >> d) & 1) == 0 {
+                pos -= r1;
+                cur = node.left;
+            } else {
+                pos = r1;
+                cur = node.right;
+            }
+            if pos == 0 {
+                return 0;
+            }
+        }
+        pos
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "popcnt")]
+    unsafe fn rank_walk_popcnt(&self, code: u64, depth: u8, mut pos: u32) -> u32 {
+        let mut cur = self.root;
+        for d in 0..depth {
+            let node = self.nodes.get_unchecked(cur as usize);
+            let r1 = node.bits.rank1_in_popcnt(pos);
+            if ((code >> d) & 1) == 0 {
+                pos -= r1;
+                cur = node.left;
+            } else {
+                pos = r1;
+                cur = node.right;
+            }
+            if pos == 0 {
+                return 0;
+            }
+        }
+        pos
+    }
+
     /// Returns `(bwt[pos], rank(bwt[pos], pos))` in a single root-to-leaf walk.
     #[inline]
     pub fn access_and_rank(&self, mut pos: u32) -> (u16, u32) {
         debug_assert!(pos < self.len);
+        #[cfg(target_arch = "x86_64")]
+        {
+            use crate::index::bitvec::simd_x86;
+            match simd_x86::mode() {
+                simd_x86::MODE_AVX2 => {
+                    return unsafe { self.access_and_rank_walk_avx2(pos) };
+                }
+                simd_x86::MODE_POPCNT => {
+                    return unsafe { self.access_and_rank_walk_popcnt(pos) };
+                }
+                _ => {}
+            }
+        }
         let mut cur = self.root;
         while (cur & LEAF_FLAG) == 0 {
             let node = unsafe { self.nodes.get_unchecked(cur as usize) };
             let (bit, r1) = node.bits.access_and_rank1(pos);
+            if bit {
+                pos = r1;
+                cur = node.right;
+            } else {
+                pos -= r1;
+                cur = node.left;
+            }
+        }
+        (cur & !LEAF_FLAG, pos)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2", enable = "popcnt")]
+    unsafe fn access_and_rank_walk_avx2(&self, mut pos: u32) -> (u16, u32) {
+        let mut cur = self.root;
+        while (cur & LEAF_FLAG) == 0 {
+            let node = self.nodes.get_unchecked(cur as usize);
+            let (bit, r1) = node.bits.access_and_rank1_in_avx2(pos);
+            if bit {
+                pos = r1;
+                cur = node.right;
+            } else {
+                pos -= r1;
+                cur = node.left;
+            }
+        }
+        (cur & !LEAF_FLAG, pos)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "popcnt")]
+    unsafe fn access_and_rank_walk_popcnt(&self, mut pos: u32) -> (u16, u32) {
+        let mut cur = self.root;
+        while (cur & LEAF_FLAG) == 0 {
+            let node = self.nodes.get_unchecked(cur as usize);
+            let (bit, r1) = node.bits.access_and_rank1_in_popcnt(pos);
             if bit {
                 pos = r1;
                 cur = node.right;
@@ -378,6 +486,10 @@ impl HuffmanWaveletTree {
         }
     }
 
+    pub fn is_mmap_backed(&self) -> bool {
+        self.nodes.iter().any(|n| n.bits.is_mmap_backed())
+    }
+
     pub fn byte_size(&self) -> usize {
         8 + self
             .nodes
@@ -386,19 +498,47 @@ impl HuffmanWaveletTree {
             .sum::<usize>()
     }
 
+    /// Serialized footprint using 8-byte-aligned node headers (`PVM1` v4).
+    pub fn aligned_byte_size(&self) -> usize {
+        8 + self
+            .nodes
+            .iter()
+            .map(|n| 8 + n.bits.byte_size())
+            .sum::<usize>()
+    }
+
     pub fn write_to<W: Write>(&self, w: &mut W) -> Result<()> {
+        self.write_with_alignment(w, false)
+    }
+
+    pub(crate) fn write_aligned_to<W: Write>(&self, w: &mut W) -> Result<()> {
+        self.write_with_alignment(w, true)
+    }
+
+    fn write_with_alignment<W: Write>(&self, w: &mut W, aligned: bool) -> Result<()> {
         w.write_all(&self.root.to_le_bytes())?;
         w.write_all(&self.len.to_le_bytes())?;
         w.write_all(&(self.nodes.len() as u16).to_le_bytes())?;
         for node in &self.nodes {
             w.write_all(&node.left.to_le_bytes())?;
             w.write_all(&node.right.to_le_bytes())?;
+            if aligned {
+                w.write_all(&0u32.to_le_bytes())?;
+            }
             node.bits.write_to(w)?;
         }
         Ok(())
     }
 
     pub fn read_from<R: Read>(r: &mut R) -> Result<Self> {
+        Self::read_with_alignment(r, false)
+    }
+
+    pub(crate) fn read_aligned_from<R: Read>(r: &mut R) -> Result<Self> {
+        Self::read_with_alignment(r, true)
+    }
+
+    fn read_with_alignment<R: Read>(r: &mut R, aligned: bool) -> Result<Self> {
         let mut hdr = [0u8; 8];
         r.read_exact(&mut hdr)?;
         let root = u16::from_le_bytes(hdr[0..2].try_into().unwrap());
@@ -407,14 +547,67 @@ impl HuffmanWaveletTree {
 
         let mut nodes = Vec::with_capacity(num_nodes);
         for _ in 0..num_nodes {
-            let mut ch = [0u8; 4];
-            r.read_exact(&mut ch)?;
-            let left = u16::from_le_bytes(ch[0..2].try_into().unwrap());
-            let right = u16::from_le_bytes(ch[2..4].try_into().unwrap());
+            let (left, right) = if aligned {
+                let mut ch = [0u8; 8];
+                r.read_exact(&mut ch)?;
+                (
+                    u16::from_le_bytes(ch[0..2].try_into().unwrap()),
+                    u16::from_le_bytes(ch[2..4].try_into().unwrap()),
+                )
+            } else {
+                let mut ch = [0u8; 4];
+                r.read_exact(&mut ch)?;
+                (
+                    u16::from_le_bytes(ch[0..2].try_into().unwrap()),
+                    u16::from_le_bytes(ch[2..4].try_into().unwrap()),
+                )
+            };
             let bits = CompactBitVec::read_from(r)?;
             nodes.push(WtNode { left, right, bits });
         }
 
+        Self::finish_loaded(root, len, nodes)
+    }
+
+    pub(crate) fn from_mmap(
+        region: &Arc<MmapRegion>,
+        offset: &mut usize,
+        limit: usize,
+        aligned: bool,
+    ) -> Result<Self> {
+        let bytes = region.as_bytes();
+        let hdr_end = offset
+            .checked_add(8)
+            .ok_or_else(|| PageVmError::Format("wavelet header offset overflow".into()))?;
+        if hdr_end > limit || hdr_end > bytes.len() {
+            return Err(PageVmError::Format("truncated wavelet header".into()));
+        }
+        let root = u16::from_le_bytes(bytes[*offset..*offset + 2].try_into().unwrap());
+        let len = u32::from_le_bytes(bytes[*offset + 2..*offset + 6].try_into().unwrap());
+        let num_nodes =
+            u16::from_le_bytes(bytes[*offset + 6..*offset + 8].try_into().unwrap()) as usize;
+        *offset = hdr_end;
+
+        let node_hdr_len = if aligned { 8 } else { 4 };
+        let mut nodes = Vec::with_capacity(num_nodes);
+        for _ in 0..num_nodes {
+            let ch_end = offset
+                .checked_add(node_hdr_len)
+                .ok_or_else(|| PageVmError::Format("wavelet node header overflow".into()))?;
+            if ch_end > limit || ch_end > bytes.len() {
+                return Err(PageVmError::Format("truncated wavelet node header".into()));
+            }
+            let left = u16::from_le_bytes(bytes[*offset..*offset + 2].try_into().unwrap());
+            let right = u16::from_le_bytes(bytes[*offset + 2..*offset + 4].try_into().unwrap());
+            *offset = ch_end;
+            let bits = CompactBitVec::from_mmap(region, offset, limit)?;
+            nodes.push(WtNode { left, right, bits });
+        }
+
+        Self::finish_loaded(root, len, nodes)
+    }
+
+    fn finish_loaded(root: u16, len: u32, nodes: Vec<WtNode>) -> Result<Self> {
         let mut codes = vec![(0u64, 0u8); ALPHABET_SIZE];
         let mut present = vec![false; ALPHABET_SIZE];
 

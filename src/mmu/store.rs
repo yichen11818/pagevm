@@ -472,6 +472,38 @@ pub struct LinkSummary {
     pub incoming: Vec<CrossRef>,
 }
 
+/// Options controlling how `VmStore` loads `.pvm` segment files from disk.
+#[derive(Debug, Clone, Copy)]
+pub struct OpenOptions {
+    /// Load `.pvm` segments via read-only OS memory mapping (`FmIndex` stays demand-paged, zero-copy).
+    pub mmap: bool,
+    /// Verify the full trailing CRC32 checksum across every `.pvm` segment on open.
+    /// Always enforced when `mmap` is `false`; optional when `mmap` is `true`.
+    pub verify_crc: bool,
+}
+
+impl Default for OpenOptions {
+    fn default() -> Self {
+        Self {
+            mmap: false,
+            verify_crc: true,
+        }
+    }
+}
+
+impl OpenOptions {
+    pub fn heap() -> Self {
+        Self::default()
+    }
+
+    pub fn mmap(verify_crc: bool) -> Self {
+        Self {
+            mmap: true,
+            verify_crc,
+        }
+    }
+}
+
 /// LSM-style multi-segment Virtual Memory Store backed by checksummed `.pvm` FM-Index files.
 pub struct VmStore {
     root_dir: PathBuf,
@@ -481,8 +513,27 @@ pub struct VmStore {
     sleep_state: SleepState,
 }
 
+fn load_segment_with_options(seg_path: &Path, opts: OpenOptions) -> Result<Segment> {
+    if opts.mmap {
+        Segment::open_mmap(seg_path, opts.verify_crc)
+    } else {
+        let f = File::open(seg_path)?;
+        Segment::read_pvm(BufReader::with_capacity(256 * 1024, f))
+    }
+}
+
 impl VmStore {
     pub fn open(store_dir: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with_options(store_dir, OpenOptions::heap())
+    }
+
+    /// Open a store using zero-copy read-only OS `mmap` for `FmIndex` segments.
+    /// Pass `verify_crc = true` to verify the full trailing CRC32 across every mapped file.
+    pub fn open_mmap(store_dir: impl AsRef<Path>, verify_crc: bool) -> Result<Self> {
+        Self::open_with_options(store_dir, OpenOptions::mmap(verify_crc))
+    }
+
+    pub fn open_with_options(store_dir: impl AsRef<Path>, opts: OpenOptions) -> Result<Self> {
         let root_dir = store_dir.as_ref().to_path_buf();
         let manifest_path = root_dir.join(MANIFEST_FILE);
         if !manifest_path.exists() {
@@ -511,11 +562,7 @@ impl VmStore {
                             break;
                         }
                         let seg_path = root_ref.join(&seg_names[i]);
-                        let res = File::open(&seg_path)
-                            .map_err(PageVmError::from)
-                            .and_then(|f| {
-                                Segment::read_pvm(BufReader::with_capacity(256 * 1024, f))
-                            });
+                        let res = load_segment_with_options(&seg_path, opts);
                         slots.lock().unwrap()[i] = Some(res);
                     });
                 }
@@ -530,9 +577,7 @@ impl VmStore {
             let mut out = Vec::with_capacity(manifest.segments.len());
             for seg_name in &manifest.segments {
                 let seg_path = root_dir.join(seg_name);
-                let f = File::open(&seg_path)?;
-                let seg = Segment::read_pvm(BufReader::with_capacity(256 * 1024, f))?;
-                out.push(seg);
+                out.push(load_segment_with_options(&seg_path, opts)?);
             }
             out
         };
@@ -558,9 +603,18 @@ impl VmStore {
         sa_rate: u32,
         isa_rate: u32,
     ) -> Result<Self> {
+        Self::open_or_create_with_options(store_dir, sa_rate, isa_rate, OpenOptions::heap())
+    }
+
+    pub fn open_or_create_with_options(
+        store_dir: impl AsRef<Path>,
+        sa_rate: u32,
+        isa_rate: u32,
+        opts: OpenOptions,
+    ) -> Result<Self> {
         let root_dir = store_dir.as_ref().to_path_buf();
         if root_dir.join(MANIFEST_FILE).exists() {
-            return Self::open(root_dir);
+            return Self::open_with_options(root_dir, opts);
         }
         fs::create_dir_all(&root_dir)?;
         let manifest = Manifest {
@@ -577,6 +631,53 @@ impl VmStore {
         };
         store.save_manifest()?;
         Ok(store)
+    }
+
+    /// Whether at least one loaded segment is backed by a zero-copy OS memory mapping.
+    pub fn is_mmap_backed(&self) -> bool {
+        self.segments.iter().any(|s| s.fm.is_mmap_backed())
+    }
+
+    /// Fast single-shot exact/case-insensitive count.
+    /// When `opts.mmap` is set and the store has no tombstones, maps ONLY the `FmIndex` section
+    /// of each `.pvm` file and skips Page Table gzip decompression completely.
+    pub fn count_fast(
+        store_dir: impl AsRef<Path>,
+        pattern: &str,
+        case_insensitive: bool,
+        opts: OpenOptions,
+    ) -> Result<u32> {
+        if !opts.mmap {
+            let store = Self::open_with_options(store_dir, opts)?;
+            return Ok(store.count(pattern, case_insensitive));
+        }
+        let root_dir = store_dir.as_ref();
+        let manifest_path = root_dir.join(MANIFEST_FILE);
+        if !manifest_path.exists() {
+            return Err(PageVmError::NotFound(format!(
+                "no PageVM store found at {} (run `pagevm index <path>` first)",
+                root_dir.display()
+            )));
+        }
+        let manifest: Manifest = serde_json::from_slice(&fs::read(&manifest_path)?)?;
+        if !manifest.tombstones.is_empty() {
+            let store = Self::open_with_options(root_dir, opts)?;
+            return Ok(store.count(pattern, case_insensitive));
+        }
+        let pat = pattern.as_bytes();
+        if pat.is_empty() {
+            return Ok(0);
+        }
+        let mut total = 0u32;
+        for seg_name in &manifest.segments {
+            let fm = Segment::open_mmap_fm_only(&root_dir.join(seg_name), opts.verify_crc)?;
+            total += if case_insensitive {
+                fm.locate_case_insensitive(pat, 0).0
+            } else {
+                fm.count(pat)
+            };
+        }
+        Ok(total)
     }
 
     pub fn root_dir(&self) -> &Path {
