@@ -1,16 +1,65 @@
 use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 
 use crate::engine::VirtualMemorySession;
 use crate::error::Result;
 use crate::mmu::VmStore;
+use crate::server::watcher::{sync_if_changed, WatchStatus, WatcherHandle};
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
 /// Run the native Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio.
 /// Compatible with Claude Desktop, Claude Code, Cursor, Windsurf, Cline, and Antigravity.
-pub fn run_stdio_server(mut store: VmStore, budget_tokens: u32) -> Result<()> {
+pub fn run_stdio_server(store: VmStore, budget_tokens: u32) -> Result<()> {
+    run_stdio_server_with_watch(store, budget_tokens, None, Duration::from_secs(2))
+}
+
+/// Same as [`run_stdio_server`], with optional live `--watch <dir>` incremental re-indexing.
+/// All watcher logs are emitted strictly to `stderr` so `stdout` stays clean JSON-RPC 2.0.
+pub fn run_stdio_server_with_watch(
+    mut store: VmStore,
+    budget_tokens: u32,
+    watch_dir: Option<PathBuf>,
+    watch_interval: Duration,
+) -> Result<()> {
+    let mut initial_fp = None;
+    let initial_status = if let Some(ref dir) = watch_dir {
+        let mut st = WatchStatus::new(dir, watch_interval.as_millis() as u64);
+        if let Ok(Some(rep)) = sync_if_changed(&mut store, dir, &mut initial_fp, &mut st) {
+            eprintln!(
+                "[pagevm watch] initial sync in {:.1} ms (+{} ~{} -{})",
+                rep.elapsed_ms, rep.added, rep.updated, rep.pruned
+            );
+        }
+        Some(st)
+    } else {
+        None
+    };
+
+    let store_dir = store.root_dir().to_path_buf();
+    let store_arc = Arc::new(Mutex::new(store));
+    let _watcher = match (watch_dir, initial_status) {
+        (Some(dir), Some(st)) => {
+            let s_ref = Arc::clone(&store_arc);
+            Some(WatcherHandle::spawn(
+                dir,
+                store_dir,
+                watch_interval,
+                initial_fp,
+                st,
+                move |f| {
+                    let mut guard = s_ref.lock().unwrap();
+                    f(&mut guard);
+                },
+            ))
+        }
+        _ => None,
+    };
+
     let mut session = VirtualMemorySession::new(budget_tokens);
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -36,7 +85,11 @@ pub fn run_stdio_server(mut store: VmStore, budget_tokens: u32) -> Result<()> {
             }
         };
 
-        if let Some(resp) = handle_jsonrpc_message(&mut store, &mut session, &msg) {
+        let resp = {
+            let mut guard = store_arc.lock().unwrap();
+            handle_jsonrpc_message(&mut guard, &mut session, &msg)
+        };
+        if let Some(resp) = resp {
             writeln!(out, "{resp}")?;
             out.flush()?;
         }

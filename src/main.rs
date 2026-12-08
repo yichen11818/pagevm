@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
 use colored::Colorize;
@@ -174,8 +174,14 @@ enum Commands {
         /// Working-memory RAM token budget per MCP session.
         #[arg(long, default_value_t = 16384)]
         budget: u32,
+        /// Optional source file or directory to watch for live incremental delta re-indexing (auto-creates store).
+        #[arg(long)]
+        watch: Option<PathBuf>,
+        /// Watch polling interval in milliseconds (minimum 250).
+        #[arg(long, default_value_t = 2000)]
+        watch_interval_ms: u64,
     },
-    /// Start the embedded REST API + interactive Web Inspector UI.
+    /// Start the embedded REST API + Web Inspector UI.
     Serve {
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
@@ -183,6 +189,12 @@ enum Commands {
         port: u16,
         #[arg(long, default_value_t = 16384)]
         budget: u32,
+        /// Optional source file or directory to watch for live incremental delta re-indexing (auto-creates store).
+        #[arg(long)]
+        watch: Option<PathBuf>,
+        /// Watch polling interval in milliseconds (minimum 250).
+        #[arg(long, default_value_t = 2000)]
+        watch_interval_ms: u64,
     },
     /// Losslessly restore all live documents straight from the compressed .pvm self-index to a directory.
     Export {
@@ -802,13 +814,43 @@ fn run(cli: Cli) -> Result<()> {
                 }
             }
         }
-        Commands::Mcp { budget } => {
-            let store = VmStore::open(&cli.store)?;
-            mcp::run_stdio_server(store, budget)?;
+        Commands::Mcp {
+            budget,
+            watch,
+            watch_interval_ms,
+        } => {
+            let store = if watch.is_some() {
+                VmStore::open_or_create(&cli.store, 32, 64)?
+            } else {
+                VmStore::open(&cli.store)?
+            };
+            mcp::run_stdio_server_with_watch(
+                store,
+                budget,
+                watch,
+                Duration::from_millis(watch_interval_ms.max(250)),
+            )?;
         }
-        Commands::Serve { host, port, budget } => {
-            let store = VmStore::open(&cli.store)?;
-            http::run_http_server(store, &host, port, budget)?;
+        Commands::Serve {
+            host,
+            port,
+            budget,
+            watch,
+            watch_interval_ms,
+        } => {
+            let store = if watch.is_some() {
+                VmStore::open_or_create(&cli.store, 32, 64)?
+            } else {
+                VmStore::open(&cli.store)?
+            };
+            http::run_http_server_with_watch(
+                store,
+                &host,
+                port,
+                budget,
+                watch,
+                Duration::from_millis(watch_interval_ms.max(250)),
+            )?;
         }
         Commands::Export { out_dir, no_verify } => {
             let store = VmStore::open(&cli.store)?;

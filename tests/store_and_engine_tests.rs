@@ -453,3 +453,59 @@ fn test_session_token_savings_telemetry_is_honest_and_clamped() {
 
     let _ = fs::remove_dir_all(&store_dir);
 }
+
+#[test]
+fn test_watcher_sync_add_modify_and_prune() {
+    use pagevm::server::watcher::{sync_if_changed, WatchStatus};
+
+    let src = temp_dir("watch_src");
+    let store_dir = temp_dir("watch_store");
+    fs::write(src.join("alpha.md"), "# Alpha\nWATCH_TOKEN_V1\n").unwrap();
+
+    let mut store = VmStore::open_or_create(&store_dir, 16, 32).unwrap();
+    let mut fp = None;
+    let mut status = WatchStatus::new(&src, 500);
+
+    let r1 = sync_if_changed(&mut store, &src, &mut fp, &mut status)
+        .unwrap()
+        .expect("initial sync should report changes");
+    assert_eq!(r1.added, 1);
+    assert_eq!(status.sync_runs, 1);
+    assert_eq!(store.count("WATCH_TOKEN_V1", false), 1);
+
+    // Unchanged directory -> no-op
+    let r2 = sync_if_changed(&mut store, &src, &mut fp, &mut status).unwrap();
+    assert!(r2.is_none());
+    assert_eq!(status.sync_runs, 1);
+
+    // Add beta.md and modify alpha.md (length delta guarantees change even on coarse mtime FS)
+    fs::write(
+        src.join("alpha.md"),
+        "# Alpha\nWATCH_TOKEN_V2_UPDATED_LONGER\n",
+    )
+    .unwrap();
+    fs::write(src.join("beta.md"), "# Beta\nBETA_LIVE_SIGNAL\n").unwrap();
+    let r3 = sync_if_changed(&mut store, &src, &mut fp, &mut status)
+        .unwrap()
+        .expect("modify + add should sync");
+    assert_eq!(r3.added, 1);
+    assert_eq!(r3.updated, 1);
+    assert_eq!(store.count("WATCH_TOKEN_V1", false), 0);
+    assert_eq!(store.count("WATCH_TOKEN_V2_UPDATED_LONGER", false), 1);
+    assert_eq!(store.count("BETA_LIVE_SIGNAL", false), 1);
+
+    // Delete beta.md -> automatically pruned
+    fs::remove_file(src.join("beta.md")).unwrap();
+    let r4 = sync_if_changed(&mut store, &src, &mut fp, &mut status)
+        .unwrap()
+        .expect("delete should prune");
+    assert_eq!(r4.pruned, 1);
+    assert_eq!(store.count("BETA_LIVE_SIGNAL", false), 0);
+    assert_eq!(status.sync_runs, 3);
+    assert_eq!(status.files_added, 2);
+    assert_eq!(status.files_updated, 1);
+    assert_eq!(status.files_pruned, 1);
+
+    let _ = fs::remove_dir_all(&src);
+    let _ = fs::remove_dir_all(&store_dir);
+}

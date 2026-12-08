@@ -1,6 +1,7 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
@@ -12,6 +13,7 @@ use crate::engine::sleep::{run_sleep, SleepOptions};
 use crate::engine::VirtualMemorySession;
 use crate::error::{PageVmError, Result};
 use crate::mmu::VmStore;
+use crate::server::watcher::{sync_if_changed, WatchStatus, WatcherHandle};
 
 const WEB_INDEX_HTML: &str = include_str!("../web/index.html");
 
@@ -22,28 +24,87 @@ struct AppState {
 
 /// Start the embedded REST API + zero-dependency Web Inspector UI server.
 pub fn run_http_server(store: VmStore, host: &str, port: u16, budget_tokens: u32) -> Result<()> {
+    run_http_server_with_watch(
+        store,
+        host,
+        port,
+        budget_tokens,
+        None,
+        Duration::from_secs(2),
+    )
+}
+
+/// Same as [`run_http_server`], with optional live `--watch <dir>` auto-reindexing.
+pub fn run_http_server_with_watch(
+    mut store: VmStore,
+    host: &str,
+    port: u16,
+    budget_tokens: u32,
+    watch_dir: Option<PathBuf>,
+    watch_interval: Duration,
+) -> Result<()> {
+    let mut initial_fp = None;
+    let initial_status = if let Some(ref dir) = watch_dir {
+        let mut st = WatchStatus::new(dir, watch_interval.as_millis() as u64);
+        if let Ok(Some(rep)) = sync_if_changed(&mut store, dir, &mut initial_fp, &mut st) {
+            println!(
+                "  Watch initial sync: {:.1} ms (+{} ~{} -{})",
+                rep.elapsed_ms, rep.added, rep.updated, rep.pruned
+            );
+        }
+        Some(st)
+    } else {
+        None
+    };
+
     let addr = format!("{host}:{port}");
     let server = Server::http(&addr)
         .map_err(|e| PageVmError::Format(format!("failed to bind {addr}: {e}")))?;
 
     println!("PageVM Web Inspector & REST API listening on http://{addr}");
     println!("  Store: {}", store.root_dir().display());
+    if let Some(ref dir) = watch_dir {
+        println!(
+            "  Watch: {} (every {} ms)",
+            dir.display(),
+            watch_interval.as_millis()
+        );
+    }
     println!("  Press Ctrl+C to stop.");
 
+    let store_dir = store.root_dir().to_path_buf();
     let state = Arc::new(Mutex::new(AppState {
         store,
         session: VirtualMemorySession::new(budget_tokens),
     }));
 
+    let watcher = match (watch_dir, initial_status) {
+        (Some(dir), Some(st)) => {
+            let s_ref = Arc::clone(&state);
+            Some(WatcherHandle::spawn(
+                dir,
+                store_dir,
+                watch_interval,
+                initial_fp,
+                st,
+                move |f| {
+                    let mut guard = s_ref.lock().unwrap();
+                    f(&mut guard.store);
+                },
+            ))
+        }
+        _ => None,
+    };
+
     for req in server.incoming_requests() {
         let state_ref = Arc::clone(&state);
-        handle_request(req, &state_ref);
+        handle_request(req, &state_ref, watcher.as_ref());
     }
 
     Ok(())
 }
 
-fn handle_request(mut req: Request, state: &Arc<Mutex<AppState>>) {
+fn handle_request(mut req: Request, state: &Arc<Mutex<AppState>>, watcher: Option<&WatcherHandle>) {
     let url = req.url().to_string();
     let (path, query_str) = url.split_once('?').unwrap_or((&url, ""));
     let params = parse_query(query_str);
@@ -84,6 +145,7 @@ fn handle_request(mut req: Request, state: &Arc<Mutex<AppState>>) {
             "conflicts": guard.store.sleep_state().conflicts,
             "last_sleep_unix": guard.store.sleep_state().last_sleep_unix,
             "session": guard.session.snapshot(),
+            "watch": watcher.map(|w| w.status()),
         })),
         (Method::Get, "/api/tree") => {
             let filter = params.get("filter").map(|s| s.as_str()).unwrap_or("");
