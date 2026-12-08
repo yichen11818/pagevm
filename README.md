@@ -306,6 +306,11 @@ Every retrieval design makes trade-offs. Here is where PageVM is **not** magic:
 - [Contributing Guide](CONTRIBUTING.md)
 - [Changelog](CHANGELOG.md)
 
+## Community & Acknowledgments
+
+- [GitHub Discussions](https://github.com/yichen11818/pagevm/discussions) & [Issues](https://github.com/yichen11818/pagevm/issues)
+- [LINUX DO](https://linux.do) — community discussion & feedback
+
 ## License
 
 MIT © 2026 [yichen11818](https://github.com/yichen11818)

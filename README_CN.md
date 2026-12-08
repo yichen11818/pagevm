@@ -187,6 +187,11 @@ Python 零依赖 SDK 用法见 [`python/README.md`](python/README.md) 与 [`exam
 - **纯同义改写（无共享字面词）**：单次字面检索不会自动把“汽车”匹配到“轿车”。建议配合 `pagevm ask` 或 MCP Agent 浏览 `vm_tree` 目录并换词多轮追问（和工程师翻文档的方式一致）。
 - **PDF / DOCX 等二进制文档**：请先用 `pdftotext` / `marker` / `docling` 等工具转为保留标题层级的 Markdown 再索引。
 
+## 社区与致谢
+
+- [GitHub Discussions](https://github.com/yichen11818/pagevm/discussions) / [Issues](https://github.com/yichen11818/pagevm/issues)
+- [LINUX DO](https://linux.do) — 社区交流与反馈
+
 ## 开源协议
 
 MIT © 2026 [yichen11818](https://github.com/yichen11818)
