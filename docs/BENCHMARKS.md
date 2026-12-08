@@ -90,3 +90,47 @@ cargo build --release
 ## Note on Exact Overlapping Counts
 
 FM-Index `count()` reports **all** exact occurrences including overlapping matches (e.g. `"aa"` inside `"aaa"` = 2), whereas Rust's `str::matches()` baseline counts non-overlapping occurrences.
+
+---
+
+## Head-to-Head Comparison: SQLite FTS5 & `ripgrep`
+
+To address the most important practical question — *"How does PageVM compare against real, battle-tested local engines instead of naive `str::matches()`?"* — the repository includes a zero-dependency reproducible script: [`scripts/bench_compare.py`](../scripts/bench_compare.py).
+
+Every engine below ran against the **exact same non-binary, `.gitignore`-filtered file set** exported to a clean temporary mirror directory (`20` whole identifiers + `20` arbitrary interior substrings + `20` unsegmented 3-char CJK phrases harvested directly from each corpus; SQLite `3.50.4`, PageVM `v0.2.0` `SA/64 ISA/128`, Windows 11 NTFS, Ryzen 7 7800X3D):
+
+```bash
+python scripts/bench_compare.py /path/to/hello-algo --sa-rate 64 --isa-rate 128 --max-segment-mb 2 --queries 20
+python scripts/bench_compare.py /path/to/new-api    --sa-rate 64 --isa-rate 128 --max-segment-mb 4 --queries 20
+```
+
+### `hello-algo` (`3,276` docs, `8.44 MiB` raw, bilingual CN/EN + multi-language code)
+
+| Self-Contained Engine | Total Disk* | `% of Raw` | Build Time | Warm In-RAM `p50` | Cold CLI `p50`** | Whole Token | Mid-Word Substring | Unsegmented CJK |
+| :--- | ---: | ---: | ---: | ---: | ---: | :---: | :---: | :---: |
+| **PageVM `.pvm` (1 seg, lossless)** | **3.26 MiB** | **38.6%** | 1,197 ms | **3.4 µs** | **45.2 ms** | **20 / 20** | **20 / 20** | **20 / 20** |
+| **PageVM `.pvm` (5 seg, `--no-dupes`)** | 3.77 MiB | 44.7% | 524 ms | *(sharded)* | — | 100% | 100% | 100% |
+| SQLite FTS5 (`unicode61`) | 16.15 MiB | 191.3% (5.0×) | **187 ms** | 171.8 µs (50×) | *(in-proc)* | 18 / 20† | 0 / 20 | 1 / 20 |
+| SQLite FTS5 (`trigram`) | 35.14 MiB | 416.3% (**10.8×**) | 1,144 ms | 240.1 µs (**70×**) | *(in-proc)* | 20 / 20 | 20 / 20 | 20 / 20 |
+| `ripgrep` (`rg -F -c`, raw files) | 8.44 MiB | 100.0% (2.6×) | **0 ms** | *(disk scan)* | 168.5 ms | exact | exact | exact |
+
+### `new-api` (`2,802` docs, `28.05 MiB` raw, production Go/TS monorepo)
+
+| Self-Contained Engine | Total Disk* | `% of Raw` | Build Time | Warm In-RAM `p50` | Cold CLI `p50`** | Whole Token | Mid-Word Substring | Unsegmented CJK |
+| :--- | ---: | ---: | ---: | ---: | ---: | :---: | :---: | :---: |
+| **PageVM `.pvm` (1 seg, lossless)** | **11.72 MiB** | **41.8%** | 3,440 ms | **5.5 µs** | **65.7 ms** | **20 / 20** | **20 / 20** | **20 / 20** |
+| **PageVM `.pvm` (8 seg, `--no-dupes`)** | 12.20 MiB | 43.5% | **845 ms** | *(sharded)* | — | 100% | 100% | 100% |
+| SQLite FTS5 (`unicode61`) | 42.75 MiB | 152.4% (3.6×) | **608 ms** | 206.8 µs (38×) | *(in-proc)* | 7 / 20† | 0 / 20 | 1 / 20 |
+| SQLite FTS5 (`trigram`) | 98.25 MiB | 350.2% (**8.4×**) | 4,004 ms | 675.7 µs (**123×**) | *(in-proc)* | 20 / 20 | 20 / 20 | 20 / 20 |
+| `ripgrep` (`rg -F -c`, raw files) | 28.05 MiB | 100.0% (2.4×) | **0 ms** | *(disk scan)* | 180.8 ms | exact | exact | exact |
+
+### Important Caveats & Where Each Tool Wins
+
+- *\*Total self-contained disk footprint*: SQLite FTS5 tables above store full document text inside the `.sqlite` DB (`optimize` run after bulk insert) so originals can be deleted, just like PageVM `.pvm`. `ripgrep` requires the raw files on disk (`100%`).
+- *\*\*Cold CLI vs warm in-RAM*: Single-shot `pagevm count` reloads and CRC32-verifies the entire `.pvm` file on every process invocation (`45–66 ms` incl. process spawn). Inside `pagevm mcp`, `pagevm serve`, or `pagevm eval`, the index stays resident in RAM (`3.4–5.5 µs`). Note also that `ripgrep` scans thousands of individual files, which carries higher OS open-file overhead on Windows NTFS than on Linux ext4/tmpfs.
+- *†Why `FTS5 unicode61` scored `18/20` and `7/20` on `Whole Token`*: Ground-truth document count checks substring presence (`query.lower() in text.lower()`). `unicode61` splits on non-alphanumeric delimiters and matches complete tokens only, so it misses occurrences embedded inside longer `CamelCase` / `snake_case` symbols, misses **0/20** interior substrings, and misses **19/20** unsegmented 3-char CJK phrases. FTS5 `trigram` matches all 3 classes cleanly (for length `>= 3`), at the cost of **8.4×–10.8×** larger disk size and **70×–123×** slower warm counts than PageVM.
+- **Honest verdict**:
+  - Use **`ripgrep`** for ad-hoc one-shot searching over live local files with zero index build step.
+  - Use **SQLite FTS5** when you already live in SQL and need relational joins over word-tokenized prose (or fast `unicode61` rebuilds).
+  - Use **vector search** when queries are pure paraphrases with zero lexical overlap (`"automobile"` → `"car"`) and no reasoning agent loop is available.
+  - Use **PageVM** when you want an **LLM memory layer** combining **sub-raw lossless storage (`38.6–41.8%`)**, **single-digit microsecond exact/CJK/substring search**, **zero-chunk structural page addresses**, **verbatim citation verification**, and a **MemR³ working-memory pager over MCP**.
