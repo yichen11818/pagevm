@@ -1259,22 +1259,41 @@ impl VmStore {
         match_len: u32,
         ctx_bytes: u32,
     ) -> HitLocation {
+        Self::build_hit_location_inner(seg, doc, rel_offset, match_len, ctx_bytes, true)
+    }
+
+    fn build_hit_location_inner(
+        seg: &Segment,
+        doc: &DocEntry,
+        rel_offset: u32,
+        match_len: u32,
+        ctx_bytes: u32,
+        need_col: bool,
+    ) -> HitLocation {
         let page = doc.deepest_page_at(rel_offset);
-        // Pick the closest preceding anchor (enclosing page start or sparse 16-line anchor).
-        let (anchor_byte, anchor_line) = if !doc.line_anchors.is_empty() {
-            let idx = doc
-                .line_anchors
-                .partition_point(|&off| off <= rel_offset)
-                .saturating_sub(1);
+        // Pick the closest preceding anchor (enclosing page start or sparse 16-line anchor)
+        // and the immediately following sparse anchor (if any) for bidirectional line counting,
+        // halving average and worst-case BWT extraction bytes with zero `.pvm` format change.
+        let (prev_byte, prev_line, next_anchor) = if !doc.line_anchors.is_empty() {
+            let next_idx = doc.line_anchors.partition_point(|&off| off <= rel_offset);
+            let idx = next_idx.saturating_sub(1);
             let ab = doc.line_anchors[idx];
             let al = (idx as u32) * LINE_ANCHOR_STRIDE + 1;
-            if ab >= page.byte_start {
+            let (pb, pl) = if ab >= page.byte_start {
                 (ab, al)
             } else {
                 (page.byte_start, page.line_start)
-            }
+            };
+            let next = if next_idx < doc.line_anchors.len() {
+                let nb = doc.line_anchors[next_idx];
+                let nl = (next_idx as u32) * LINE_ANCHOR_STRIDE + 1;
+                (nb > rel_offset).then_some((nb, nl))
+            } else {
+                None
+            };
+            (pb, pl, next)
         } else {
-            (page.byte_start, page.line_start)
+            (page.byte_start, page.line_start, None)
         };
 
         let s_start = rel_offset.saturating_sub(ctx_bytes);
@@ -1282,28 +1301,75 @@ impl VmStore {
 
         // Guard against gigantic minified single-line files (>8 KiB between 16-line anchors).
         const MAX_LINE_SCAN_BYTES: u32 = 8192;
-        let scan_start = if rel_offset.saturating_sub(anchor_byte) <= MAX_LINE_SCAN_BYTES {
-            anchor_byte
+        let scan_start = if rel_offset.saturating_sub(prev_byte) <= MAX_LINE_SCAN_BYTES {
+            prev_byte
         } else {
             rel_offset.saturating_sub(MAX_LINE_SCAN_BYTES)
         };
 
-        // Single combined BWT extraction covers both line/col counting AND UTF-8 snippet.
-        let ext_start = scan_start.min(s_start);
-        let ext_end = rel_offset.max(s_end);
-        let buf = seg
-            .fm
-            .extract_range(doc.fm_start + ext_start, doc.fm_start + ext_end);
+        let ext_lo_fwd = scan_start.min(s_start);
+        let ext_hi_fwd = rel_offset.max(s_end);
+        let cost_fwd = ext_hi_fwd.saturating_sub(ext_lo_fwd);
 
-        let p_lo = (scan_start - ext_start) as usize;
-        let p_hi = (rel_offset - ext_start) as usize;
-        let prefix = &buf[p_lo..p_hi.min(buf.len())];
-        let nl_count = prefix.iter().filter(|&&b| b == b'\n').count() as u32;
-        let line = anchor_line + nl_count;
-        let last_nl = prefix.iter().rposition(|&b| b == b'\n');
-        let col = match last_nl {
-            Some(pos) => (prefix.len() - pos) as u32,
-            None => rel_offset - anchor_byte + 1,
+        let use_backward = next_anchor.and_then(|(nb, nl)| {
+            if nb.saturating_sub(rel_offset) <= MAX_LINE_SCAN_BYTES {
+                let ext_lo_bwd = s_start;
+                let ext_hi_bwd = nb.max(s_end).min(doc.byte_len);
+                let cost_bwd = ext_hi_bwd.saturating_sub(ext_lo_bwd);
+                (cost_bwd < cost_fwd && ext_hi_bwd >= nb)
+                    .then_some((nb, nl, ext_lo_bwd, ext_hi_bwd))
+            } else {
+                None
+            }
+        });
+
+        let (line, col, ext_start, buf) = if let Some((nb, nl, ext_lo, ext_hi)) = use_backward {
+            let buf = seg
+                .fm
+                .extract_range(doc.fm_start + ext_lo, doc.fm_start + ext_hi);
+            let rel_in_buf = (rel_offset - ext_lo).min(buf.len() as u32) as usize;
+            let nb_in_buf = (nb - ext_lo).min(buf.len() as u32) as usize;
+            let nl_after = buf[rel_in_buf..nb_in_buf]
+                .iter()
+                .filter(|&&b| b == b'\n')
+                .count() as u32;
+            let line = nl.saturating_sub(nl_after);
+            let col = if !need_col {
+                1
+            } else if let Some(pos) = buf[..rel_in_buf].iter().rposition(|&b| b == b'\n') {
+                (rel_in_buf - pos) as u32
+            } else if ext_lo == 0 {
+                rel_offset + 1
+            } else if ext_lo <= prev_byte {
+                rel_offset - prev_byte + 1
+            } else {
+                let extra = seg
+                    .fm
+                    .extract_range(doc.fm_start + scan_start, doc.fm_start + ext_lo);
+                match extra.iter().rposition(|&b| b == b'\n') {
+                    Some(pos) => (extra.len() - pos) as u32 + rel_in_buf as u32,
+                    None => rel_offset - prev_byte + 1,
+                }
+            };
+            (line, col, ext_lo, buf)
+        } else {
+            let buf = seg
+                .fm
+                .extract_range(doc.fm_start + ext_lo_fwd, doc.fm_start + ext_hi_fwd);
+            let p_lo = (scan_start - ext_lo_fwd) as usize;
+            let p_hi = (rel_offset - ext_lo_fwd) as usize;
+            let prefix = &buf[p_lo..p_hi.min(buf.len())];
+            let nl_count = prefix.iter().filter(|&&b| b == b'\n').count() as u32;
+            let line = prev_line + nl_count;
+            let col = if !need_col {
+                1
+            } else {
+                match prefix.iter().rposition(|&b| b == b'\n') {
+                    Some(pos) => (prefix.len() - pos) as u32,
+                    None => rel_offset - prev_byte + 1,
+                }
+            };
+            (line, col, ext_lo_fwd, buf)
         };
 
         let snippet = if ctx_bytes == 0 && match_len == 0 {
@@ -1703,9 +1769,9 @@ impl VmStore {
         };
 
         let primary_cap = if primary_count <= 1 {
-            (limit * 8).clamp(32, 96)
+            (limit * 6).clamp(28, 96)
         } else {
-            (limit * 16).clamp(64, 180)
+            (limit * 14).clamp(56, 160)
         };
         let mut any_primary_missed = false;
         let mut evaluated_terms = 0usize;
@@ -1903,25 +1969,15 @@ impl VmStore {
                 let seg = &self.segments[acc.seg_idx];
                 let doc = &seg.meta.docs[acc.doc_idx];
                 let page = &doc.pages[acc.page_id as usize];
-                let loc = Self::build_hit_location(
+                let loc = Self::build_hit_location_inner(
                     seg,
                     doc,
                     acc.first_rel_offset,
                     acc.first_match_len,
-                    90,
+                    64,
+                    false,
                 );
-                let mut sample_lines = vec![loc.line];
-                if let Some(&off) = acc
-                    .sample_offsets
-                    .iter()
-                    .find(|&&o| o.abs_diff(acc.first_rel_offset) > 80)
-                {
-                    let extra = Self::build_hit_location(seg, doc, off, 0, 0);
-                    if !sample_lines.contains(&extra.line) {
-                        sample_lines.push(extra.line);
-                    }
-                }
-                sample_lines.sort_unstable();
+                let sample_lines = vec![loc.line];
                 let mut matched_terms: Vec<String> = acc.matched_terms.into_iter().collect();
                 matched_terms.sort();
                 let summary = self.sleep_state.page_summaries.get(&page.addr).cloned();

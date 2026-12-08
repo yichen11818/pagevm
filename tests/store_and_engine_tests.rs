@@ -509,3 +509,40 @@ fn test_watcher_sync_add_modify_and_prune() {
     let _ = fs::remove_dir_all(&src);
     let _ = fs::remove_dir_all(&store_dir);
 }
+
+#[test]
+fn test_bidirectional_line_anchors_exact_line_and_col() {
+    let store_dir = temp_dir("bidir_lines");
+    let mut store = VmStore::open_or_create(&store_dir, 16, 32).unwrap();
+
+    // 55 lines spanning 4 sparse 16-line anchor blocks, mixing short lines, long lines (>80 B),
+    // CRLF, and CJK UTF-8 so both forward and backward anchor paths and long-line col fallback run.
+    let mut body = String::new();
+    for line_no in 1..=55u32 {
+        let pad = if line_no % 7 == 0 {
+            "x".repeat(95)
+        } else if line_no % 5 == 0 {
+            "中文前缀_".to_string()
+        } else {
+            "pad_".repeat((line_no % 6) as usize)
+        };
+        let eol = if line_no % 2 == 0 { "\r\n" } else { "\n" };
+        body.push_str(&format!("{pad}MARKER_L{line_no:02}_END{eol}"));
+    }
+    store.upsert_document("lines.txt", body.as_bytes()).unwrap();
+
+    for line_no in 1..=55u32 {
+        let needle = format!("MARKER_L{line_no:02}_END");
+        let byte_pos = body.find(&needle).unwrap();
+        let expected_col = match body[..byte_pos].rfind('\n') {
+            Some(nl) => (byte_pos - nl) as u32,
+            None => (byte_pos + 1) as u32,
+        };
+        let (cnt, hits) = store.locate(&needle, false, 4, 24);
+        assert_eq!(cnt, 1, "needle {needle}");
+        assert_eq!(hits[0].line, line_no, "line mismatch for {needle}");
+        assert_eq!(hits[0].col, expected_col, "col mismatch for {needle}");
+    }
+
+    let _ = fs::remove_dir_all(&store_dir);
+}
