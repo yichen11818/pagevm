@@ -47,7 +47,7 @@ Traditional RAG tries to bolt external memory onto LLMs using three destructive 
 
 **PageVM treats external knowledge like an OS Virtual Memory subsystem:**
 
-- **Compressed Self-Index (`Disk Swap`)**: Pure-Rust linear-time `SA-IS` + Burrows-Wheeler Transform + parallel top-down Huffman Wavelet Tree with 2048-bit bidirectional SWAR popcount superblocks + bit-packed sampled `SA`/`ISA` + compact binary varint Page Table (`PVM1` v3). **No raw text copy is stored on disk** — `.pvm` files shrink to **38.6–45.7% of raw size** (`34.4–41.4%` FM-Index core) while reconstructing every byte **100% losslessly** (`pagevm export`) and answering exact substring counts in **`O(|pattern|)` microseconds**.
+- **Compressed Self-Index (`Disk Swap`)**: Pure-Rust linear-time `SA-IS` + Burrows-Wheeler Transform + parallel top-down Huffman Wavelet Tree with 2048-bit bidirectional SIMD (`AVX2`/`POPCNT`/`NEON`) & SWAR popcount superblocks + bit-packed sampled `SA`/`ISA` + compact binary varint Page Table (`PVM1` v4, 8-byte-aligned for zero-copy `--mmap`, backward-compatible with v3). **No raw text copy is stored on disk** — `.pvm` files shrink to **38.6–45.7% of raw size** (`34.4–41.4%` FM-Index core) while reconstructing every byte **100% losslessly** (`pagevm export`) and answering exact substring counts in **`O(|pattern|)` microseconds**.
 - **Native Structural Page Table (`MMU`)**: Parses Markdown heading trees (with YAML frontmatter & code-fence safety), source code symbols (Rust, Python, TS/JS incl. arrow functions, Go, Java, C/C++, C#), JSON, SQL DDL, TOML/YAML/HTML, and cross-document backlinks in milliseconds — **zero LLM API calls to ingest**.
 - **Working-Memory Pager & Context GC (`RAM`)**: Mount intact pages (`doc.md#p4`) under a strict token budget with `pin` and automatic LRU eviction. Implements the **MemR³ Evidence-Gap State Machine** (`retrieve → page_in → record_evidence → evict → answer`), masking digested pages into 1-line stubs while retaining verified evidence IDs.
 - **Verbatim Citation Proofs**: Every recorded quote is checked directly against the compressed FM-Index — fabricated citations are immediately flagged `UNVERIFIED`.
@@ -164,7 +164,8 @@ pagevm tree
 pagevm search "Ed25519 access token TTL"
 
 # 5. Exact O(|pattern|) substring, CJK, regex & infini-gram continuation queries
-pagevm count "ERR_RATE_LIMIT_4291"
+# Pass `--mmap` (or `PAGEVM_MMAP=1`) for zero-copy OS-mapped segments (+ `--verify` for CRC32)
+pagevm --mmap count "ERR_RATE_LIMIT_4291"
 pagevm search "15 分钟" --exact
 pagevm search "ERR_[A-Z_]+_[0-9]+" --regex
 pagevm search "ERR_" --next
@@ -282,15 +283,15 @@ Every retrieval design makes trade-offs. Here is where PageVM is **not** magic:
 
 - **Tiny corpora (`< ~50 KiB`)**: Fixed Huffman Wavelet Tree & `C[]` table headers (~10 KiB) make `.pvm` larger than raw text on a handful of tiny notes. Sub-raw compression (`~39–46%`) kicks in once your corpus reaches hundreds of KiB / MiB.
 - **Pure paraphrase queries without shared vocabulary**: Searching `"automobile"` will not directly hit a doc that only says `"car"` in a single lexical call. Pair PageVM with an LLM reasoning loop (`pagevm ask` or MCP agent) that navigates the `vm_tree` hierarchy and tries alternate terms — just like a human engineer reading docs.
-- **Single-node segment sizing**: Current `.pvm` segments use `u32` internal coordinates (safe up to ~2 GiB per segment, multi-segment stores can hold more). Distributed multi-TB sharding and `mmap` loading are on the roadmap.
+- **Single-node segment sizing**: Current `.pvm` segments use `u32` internal coordinates (safe up to ~2 GiB per segment, multi-segment stores can hold more). Zero-copy `--mmap` keeps `FmIndex` bytes demand-paged in the OS page cache; distributed multi-TB sharding is outside the current single-binary scope.
 - **Binary document formats (PDF / DOCX)**: Convert PDFs/Office docs to Markdown or text first (e.g., via `pdftotext`, `marker`, or `docling`) so PageVM can preserve native heading layout.
 
 ---
 
 ## Roadmap
 
-- [ ] `mmap`-backed `.pvm` segment reader for low-RAM multi-gigabyte corpora
-- [ ] Optional SIMD / AVX2 popcount rank kernel in `CompactBitVec`
+- [x] `mmap`-backed `.pvm` segment reader for low-RAM multi-gigabyte corpora (`v0.4.0`, `--mmap` / `--verify`, `PVM1` v4)
+- [x] Optional SIMD / AVX2 / NEON popcount rank kernel in `CompactBitVec` (`v0.4.0`, runtime-detected, zero external crates)
 - [ ] Optional `tree-sitter` parser feature for deeper AST symbol & call-graph pages
 - [ ] Built-in PDF / DOCX layout-preserving ingestion adapter
 - [ ] Native PyO3 / `pip install pagevm` prebuilt wheels & Homebrew formula

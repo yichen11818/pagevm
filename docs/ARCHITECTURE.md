@@ -17,8 +17,8 @@ PageVM replaces that entire stack with a single **lossless compressed self-index
 4. **Uniform-Word-Elided `CompactBitVec` (`src/index/bitvec.rs`)**:
    - Groups bits into **2048-bit cache-line-friendly superblocks** (`32 × u64` words) with a `16`-byte `#[repr(C)]` header (`rank_base: u32`, `payload_base: u32`, `tags: u64` storing 32 × 2-bit tags — 4 superblocks fit exactly per 64-byte cache line, only **6.25%** metadata overhead).
    - Tag `00` = all-zero `u64` (**0 payload bytes**); tag `01` = all-one `u64` (**0 payload bytes**); tag `10` = mixed `u64` stored in `payload`. Completely uniform bitvectors store zero superblocks and zero payload words.
-   - **Bidirectional SWAR popcount scan**: counts `TAG_ONE` and `TAG_RAW` masks in parallel with `count_ones()`. For `blk <= 16` accumulates forward from `sb.rank_base`; for `blk > 16` subtracts backward from `superblocks[sb_idx + 1].rank_base`, cutting worst-case payload word pops strictly in half (`31 → 15`) with zero extra memory.
-   - `read_from` strictly validates tag legality (`0b11` rejected), payload-base continuity, and rank monotonicity before any unchecked indexing occurs.
+   - **Bidirectional SIMD / SWAR popcount scan**: counts `TAG_ONE` and `TAG_RAW` masks in parallel with `count_ones()`. For `blk <= 16` accumulates forward from `sb.rank_base`; for `blk > 16` subtracts backward from `superblocks[sb_idx + 1].rank_base`, cutting worst-case payload word pops strictly in half (`31 → 15`) with zero extra memory. Runtime CPU detection (`active_popcount_kernel()`) dispatches to `avx2+popcnt` (out-of-line 256-bit `vpshufb` + `vpsadbw` for `>= 12` raw words + 4-way unrolled hardware `popcnt`), `popcnt`, `aarch64` NEON (`vcntq_u8` + pairwise widening), or scalar SWAR, with `#[target_feature]` hoisted to the full root-to-leaf walk in `HuffmanWaveletTree`.
+   - `read_from` and `from_mmap` strictly validate tag legality (`0b11` rejected), payload-base continuity, and rank monotonicity before any unchecked indexing occurs (without faulting `payload` pages under `mmap`).
 5. **Bit-Packed Sampled SA & ISA (`src/index/packed.rs`)**:
    - Sampled `SA[i]` for `i % sa_rate == 0` (default `32`) maps any suffix-array row back to its corpus offset via LF-mapping without an extra `is_sampled` bitmap.
    - Sampled `ISA[p]` for `p % isa_rate == 0` (default `64`) allows **100% lossless byte-exact reconstruction** of any range `[start, end)` directly backward through the BWT — no duplicate raw text is ever stored on disk.
@@ -28,17 +28,18 @@ PageVM replaces that entire stack with a single **lossless compressed self-index
    - `range_frequencies(lo, hi)` answers exact preceding-byte distributions in `O(k log σ)`.
    - `lf_step()` uses unchecked `c_table` indexing guaranteed sound by load-time leaf validation (`sym < ALPHABET_SIZE`).
 
-## 2. Binary `.pvm` Segment Format (`PVM1` v3, `src/mmu/page_table.rs`)
+## 2. Binary `.pvm` Segment Format (`PVM1` v4, `src/mmu/page_table.rs`)
 
 ```text
-+--------+---------+-------+------------+-----------+----------+--------+-------------------------------+------------------+--------+
-| "PVM1" | version | flags | segment_id | raw_bytes | meta_len | fm_len | gzip4(varint-bin SegmentMeta) | FmIndex binary   | CRC32  |
-|  4 B   |  4 B(3) |  4 B  |    8 B     |    8 B    |   8 B    |  8 B   |          meta_len B           |    fm_len B      |  4 B   |
-+--------+---------+-------+------------+-----------+----------+--------+-------------------------------+------------------+--------+
++--------+---------+-------+------------+-----------+----------+--------+-------------------------------+-----------+------------------+--------+
+| "PVM1" | version | flags | segment_id | raw_bytes | meta_len | fm_len | gzip4(varint-bin SegmentMeta) | pad (0..7)| FmIndex binary   | CRC32  |
+|  4 B   |  4 B(4) |  4 B  |    8 B     |    8 B    |   8 B    |  8 B   |          meta_len B           | align-8 B |    fm_len B      |  4 B   |
++--------+---------+-------+------------+-----------+----------+--------+-------------------------------+-----------+------------------+--------+
 ```
 
-- **Compact Binary Varint Page Table (v3)**: Replaces JSON with unsigned LEB128 varints and zigzag delta encoding (`line_anchors`, `repeated_blocks.offsets`), 1-byte `PageKind` and common language enum codes, raw 32-byte SHA-256 digests, and a 1-byte `DocMetadata` presence bitmask. Redundant fields (`page.addr`, `page.children`, `CrossRef.source_doc`) are omitted on disk and deterministically reconstructed during load — cutting Page Table size by **34–37%** and cold-load time by **2.4×–2.8×** vs JSON.
-- **Streaming CRC32**: `write_pvm()` hashes header, compressed metadata, and FM-Index payload directly via a tee writer without allocating a second concatenated buffer. Every `VmStore::open()` verifies the trailing CRC32 checksum before exposing data (reading multi-segment stores in parallel).
+- **8-Byte Aligned Zero-Copy `mmap` (`PVM1` v4, `flags & 1`)**: Inserts `0..7` zero padding bytes after the compressed Page Table (covered by CRC32) and aligns wavelet node headers (`8 B`), `CompactBitVec` superblocks/payloads, and `PackedInts` (`16 B` header) to 8-byte boundaries (`+717–751 B`, `< 0.02%` total size overhead). With `--mmap`, little-endian hosts borrow `&[SuperBlock]` and `&[u64]` slices directly from the OS page cache via branchless `AlignedBuf<T>` (`src/index/mmap.rs`, zero external crates). Legacy **`PVM1` v3** segments remain transparently readable (falling back to unaligned copy on `--mmap`).
+- **Compact Binary Varint Page Table**: Uses unsigned LEB128 varints and zigzag delta encoding (`line_anchors`, `repeated_blocks.offsets`), 1-byte `PageKind` and common language enum codes, raw 32-byte SHA-256 digests, and a 1-byte `DocMetadata` presence bitmask. Redundant fields (`page.addr`, `page.children`, `CrossRef.source_doc`) are omitted on disk and deterministically reconstructed during load — cutting Page Table size by **34–37%** and cold-load time by **2.4×–2.8×** vs JSON.
+- **Zero-Metadata Fast Path & CRC32**: `write_pvm()` streams header, compressed metadata, alignment pad, and FM-Index payload through a CRC32 tee writer without duplicating buffers. Heap `VmStore::open()` always verifies CRC32; `--mmap` makes full-file CRC32 opt-in via `--verify` so cold queries avoid faulting untouched pages, and `pagevm --mmap count` skips gzip-decoding `SegmentMeta` altogether (`open_mmap_fm_only`) when there are no tombstones.
 
 ## 3. Zero-Chunk Structural Page Table (`src/mmu/parser.rs`)
 

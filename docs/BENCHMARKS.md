@@ -77,6 +77,19 @@ cargo build --release
 
 *(Build time on `new-api`: `6,448.7 ms` in `v2` → `3,471.9 ms` single-seg / `723–814 ms` (`34–39 MiB/s`) with `--max-segment-mb 4 --no-dupes`.)*
 
+### 5. `v0.4.0` Zero-Copy `mmap` (`PVM1` v4) & SIMD Popcount (`avx2+popcnt`)
+
+Measured on the same Ryzen 7 7800X3D host (`rustc 1.89.0`, `SA/64 ISA/128`, `80` sampled queries, `pagevm bench --json` and `pagevm --mmap bench --json`):
+
+| Corpus (1 seg) | `v0.3.0` `.pvm` (v3) | `v0.4.0` `.pvm` (v4, align-8) | Alignment Overhead | Heap Load | Full `mmap` Load | `mmap` + `--verify` | **FM-Only `mmap`** | `mmap` Zero-Copy |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| `hello-algo` (`8.44 MiB`) | `3,419,751 B` (`38.63%`) | `3,420,468 B` (`38.64%`) | **`+717 B` (+0.021%)** | `9.7–11.1 ms` | `8.1–8.6 ms` | `8.7–9.2 ms` | **`0.35–0.39 ms` (~26×)** | `true` |
+| `new-api` (`28.05 MiB`) | `12,294,061 B` (`41.79%`) | `12,294,812 B` (`41.79%`) | **`+751 B` (+0.006%)** | `26.5–34.8 ms` | `19.4–20.0 ms` | `21.5–21.8 ms` | **`0.62–0.67 ms` (~43×)** | `true` |
+
+- **Single-shot CLI `pagevm count "channel"` wall-clock p50** (9 runs on 28.05 MiB `new-api`, including ~30 ms Windows process spawn): heap **`66.7 ms`** → `--mmap` **`37.0 ms` (`-44.5%`)** → `--mmap --verify` **`38.3 ms` (`-42.6%`)**.
+- **Why full `open_mmap` stays `~19.4 ms` on `new-api`**: ~96% of full-store open time is gzip-decoding the 966 KiB binary Page Table into 23,824 heap `PageEntry` structs; FM-Index mapping itself finishes in **`0.62–0.67 ms`** (`count_fast` skips `SegmentMeta` when tombstones are empty).
+- **Honest SIMD query latency finding (`avx2+popcnt` vs `v0.3.0` scalar SWAR)**: `hello-algo` `count()` p50 moved `3.2 → 3.0–3.1 µs` (`search_pages()` `452.0 → 437.7 µs`), `new-api` stayed within run-to-run noise (`count()` `5.5 → 5.6–6.2 µs`, `loc(10)` `902.6 → 833.6–955.6 µs`). Because BWT uniform-word elision leaves only ~3–6 mixed `u64` payload words per superblock hop on real corpora, single-threaded FM-Index traversal is bounded by **dependent random L3 cache-line latency** rather than popcount ALU throughput. Dense slices (`>= 12` words on `x86_64`, `>= 4` words on `aarch64`) still use out-of-line AVX2 `vpshufb` / NEON `vcntq_u8`.
+
 ## Tuning Guide
 
 - **Balanced single-segment default (`--sa-rate 32 --isa-rate 64`)**: ~45–46% of raw size on multi-MB corpora, fastest `count()` (`~3 µs`) and `raw_locate()` (`~26 µs` on 8.4 MiB).

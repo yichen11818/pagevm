@@ -2,6 +2,38 @@
 
 All notable changes to **PageVM** are documented here.
 
+## [0.4.0] - 2026-12-08
+
+### Added
+- **Zero-dependency cross-platform `mmap` `.pvm` segment reader** (closes #1, `src/index/mmap.rs`):
+  - Read-only OS virtual memory mapping (`CreateFileMappingW` / `MapViewOfFile` on Windows, `mmap(PROT_READ, MAP_PRIVATE)` on 64-bit Unix, safe `fs::read` fallback elsewhere) wrapped in `Arc<MmapRegion>` with RAII `Drop` and branchless `AlignedBuf<T>` (`(ptr, len, Backing)` — zero enum tag check on hot slice access, stable `Box<[T]>` pointer for owned buffers).
+  - Global CLI flags `--mmap` (`PAGEVM_MMAP`) and `--verify` wired through `OpenOptions { mmap, verify_crc }` (`VmStore::open_mmap`, `open_with_options`, `open_or_create_with_options`).
+  - Zero-metadata fast path `VmStore::count_fast` (`Segment::open_mmap_fm_only`) for `pagevm --mmap count` on tombstone-free stores — skips gzip-decoding `SegmentMeta` completely.
+  - **`PVM1` v4 8-byte-aligned segment format**: aligns `FmIndex`, wavelet node headers (`left: u16, right: u16, pad: u32`), `CompactBitVec` superblocks/payloads, and `PackedInts` (`16 B` header) to 8-byte boundaries so little-endian hosts borrow slices straight out of the OS page cache with zero heap copy. Alignment padding adds only **`+717 B` (+0.02%)** on `hello-algo` and **`+751 B` (+0.006%)** on 28.05 MiB `new-api`.
+  - **100% transparent backward compatibility with `PVM1` v3 stores** (`v0.2.0` / `v0.3.0`): `read_pvm` and `open_mmap` detect v3 automatically and fall back cleanly to unaligned little-endian copy — no re-index required.
+  - `VmStore::compact()` explicitly releases old mapped segments before `fs::remove_file` so compaction works safely on Windows file-mapping semantics.
+- **Runtime-detected SIMD / hardware popcount rank kernels** (closes #2, `src/index/bitvec.rs`, `src/index/wavelet.rs`, zero new crates):
+  - `x86_64`: cached `AtomicU8` runtime detection selecting `avx2+popcnt` (256-bit `vpshufb` + `vpsadbw` Muła–Kurz–Lemire batched to `31 × 4` words to avoid `u8` overflow, kept `#[inline(never)]` so short BWT wavelet walks avoid `ymm` register spills and `vzeroupper` overhead, plus 4-way unrolled hardware `popcnt` for `< 12` words), `popcnt`, or scalar SWAR fallback.
+  - `aarch64`: 128-bit NEON `vcntq_u8` + pairwise widening `vpaddlq_u8`/`vpaddlq_u16`/`vpaddlq_u32` (batched to `31 × 2` words).
+  - Hoisted `#[target_feature]` dispatch in `HuffmanWaveletTree::rank` and `access_and_rank` to execute each entire root-to-leaf walk natively with zero per-level cross-ABI call overhead.
+  - Exposed `active_popcount_kernel()`, `popcount_slice()`, `popcount_slice_scalar()`, and extended `pagevm bench` (text + `--json`) with `popcount_kernel`, `query_mode`, `mmap_zero_copy`, `mmap_load_ms`, `mmap_verify_load_ms`, and `mmap_fm_only_ms`.
+
+### Performance
+- **Cold open (`mmap`)**:
+  - `hello-algo` (`8.44 MiB`, 1 seg `3.26 MiB`): heap `9.7–11.1 ms` → full `mmap` **`8.1–8.6 ms`** → **`fm-only mmap` `0.35–0.39 ms` (`~25–28×` faster)**.
+  - `new-api` (`28.05 MiB`, 1 seg `11.72 MiB`): heap `26.5–34.8 ms` → full `mmap` **`19.4–20.0 ms`** → **`fm-only mmap` `0.62–0.67 ms` (`~40–50×` faster)** (`mmap+verify` `21.5–21.8 ms`). ~96% of full `open_mmap` latency is gzip-decoding the 966 KiB Page Table into 23,824 heap `PageEntry` structs.
+  - Single-shot CLI `pagevm count "channel"` wall-clock p50 (9 runs, incl. ~30 ms Windows process spawn) on `new-api`: heap **`66.7 ms`** → `--mmap` **`37.0 ms` (`-44.5%`)** → `--mmap --verify` **`38.3 ms` (`-42.6%`)**.
+- **SIMD query latency note**: While `popcount_slice` accelerates dense bitvector scans directly, uniform-word elision on real BWT corpora leaves only ~3–6 mixed `u64` payload words per superblock hop. As a result, single-threaded FM-Index traversal remains dominated by dependent random L3 cache-line latency rather than popcount ALU throughput (`hello-algo` `count()` p50 `3.2 → 3.0–3.1 µs`, `new-api` `5.5 → 5.6–6.2 µs`, `loc(10)` within `±5%` across runs).
+
+### Security & Hardening
+- `PackedInts` load validation (`validate_packed_header`) now enforces `width <= 32` **and** `num_words >= total_bits.div_ceil(64) + 1`, rejecting truncated word counts on corrupt `.pvm` files without out-of-bounds access.
+- `CompactBitVec::from_mmap` preserves full load-time tag (`0b11` rejection), `payload_base` continuity, bounds, and `rank_base` monotonicity verification without faulting `payload` pages.
+- Compile-time layout guard `size_of::<SuperBlock>() == 16 && align_of::<SuperBlock>() == 8`.
+
+### Tests
+- Added 4 integration tests (19 total Rust tests): SIMD popcount parity across batch boundaries (`0..=40`, `61..65`, `123..128`, `247..249`, `300`) and dense `rank1` vs `rank1_scalar`, `PackedInts` truncated-word rejection, zero-copy `PVM1` v4 + legacy v3 `mmap` compat / `--verify` / Windows delete-after-compact, and corrupt `0b11` tag rejection on `mmap`.
+- Added `--mmap` and `--mmap --verify` checks to cross-platform CI smoke test (`ubuntu-latest`, `macos-latest`, `windows-latest`).
+
 ## [0.3.0] - 2026-12-08
 
 ### Added
