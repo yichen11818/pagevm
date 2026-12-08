@@ -2,6 +2,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use ignore::WalkBuilder;
@@ -10,11 +12,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::{PageVmError, Result};
-use crate::index::FmIndex;
+use crate::index::{FmBuildTimings, FmIndex};
 use crate::mmu::page_table::{
     CrossRef, DocEntry, PageEntry, Segment, SegmentMeta, LINE_ANCHOR_STRIDE,
 };
-use crate::mmu::parser::parse_document;
+use crate::mmu::parser::{parse_document, ParsedDoc};
 
 pub const MANIFEST_FILE: &str = "manifest.json";
 pub const SLEEP_CACHE_FILE: &str = "sleep_state.json";
@@ -115,11 +117,222 @@ pub struct ConflictNotice {
     pub detail: String,
 }
 
+fn worker_count(max_cap: usize) -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, max_cap.max(1))
+}
+
+struct PendingDoc {
+    path: String,
+    bytes: Vec<u8>,
+    hash: String,
+    mtime: u64,
+}
+
+enum ScannedFile {
+    SkipErr,
+    TooLarge,
+    Binary,
+    Ready(PendingDoc),
+}
+
+struct BuiltSegment {
+    filename: String,
+    segment: Segment,
+    fm_timings: FmBuildTimings,
+    parse_ms: f64,
+    write_ms: f64,
+}
+
+fn scan_candidate(rel_str: String, full_path: &Path, max_file_bytes: usize) -> ScannedFile {
+    let meta = match fs::metadata(full_path) {
+        Ok(m) => m,
+        Err(_) => return ScannedFile::SkipErr,
+    };
+    if meta.len() as usize > max_file_bytes {
+        return ScannedFile::TooLarge;
+    }
+    let bytes = match fs::read(full_path) {
+        Ok(b) => b,
+        Err(_) => return ScannedFile::SkipErr,
+    };
+    if is_probably_binary(&bytes) {
+        return ScannedFile::Binary;
+    }
+    let hash = sha256_hex(&bytes);
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    ScannedFile::Ready(PendingDoc {
+        path: rel_str,
+        bytes,
+        hash,
+        mtime,
+    })
+}
+
+fn parse_docs_parallel(items: &[PendingDoc]) -> (Vec<ParsedDoc>, f64) {
+    let t0 = Instant::now();
+    let total_bytes: usize = items.iter().map(|d| d.bytes.len()).sum();
+    let workers = worker_count(8);
+    let parsed =
+        if workers > 1 && (items.len() >= 16 || (items.len() >= 4 && total_bytes >= 262_144)) {
+            let chunk_len = items.len().div_ceil(workers);
+            std::thread::scope(|s| {
+                let handles: Vec<_> = items
+                    .chunks(chunk_len)
+                    .map(|chunk| {
+                        s.spawn(move || {
+                            chunk
+                                .iter()
+                                .map(|item| parse_document(&item.path, &item.bytes))
+                                .collect::<Vec<_>>()
+                        })
+                    })
+                    .collect();
+                let mut out = Vec::with_capacity(items.len());
+                for h in handles {
+                    out.extend(h.join().expect("parser worker thread panicked"));
+                }
+                out
+            })
+        } else {
+            items
+                .iter()
+                .map(|item| parse_document(&item.path, &item.bytes))
+                .collect()
+        };
+    (parsed, t0.elapsed().as_secs_f64() * 1000.0)
+}
+
+fn build_and_write_segment(
+    root_dir: &Path,
+    seg_id: u64,
+    items: Vec<PendingDoc>,
+    sa_rate: u32,
+    isa_rate: u32,
+    detect_dupes_min_len: Option<usize>,
+) -> Result<BuiltSegment> {
+    let total_bytes: usize = items.iter().map(|d| d.bytes.len()).sum();
+    let overlap_parse = worker_count(2) > 1 && (items.len() >= 4 || total_bytes >= 65_536);
+
+    let (fm_res, (parsed_docs, parse_ms)) = if overlap_parse {
+        let items_ref = items.as_slice();
+        std::thread::scope(|s| {
+            let parse_handle = s.spawn(move || parse_docs_parallel(items_ref));
+            let slices: Vec<&[u8]> = items_ref.iter().map(|d| d.bytes.as_slice()).collect();
+            let fm_res =
+                FmIndex::build_from_docs_timed(&slices, sa_rate, isa_rate, detect_dupes_min_len);
+            let parsed = parse_handle.join().expect("parse coordinator panicked");
+            (fm_res, parsed)
+        })
+    } else {
+        let slices: Vec<&[u8]> = items.iter().map(|d| d.bytes.as_slice()).collect();
+        let fm_res =
+            FmIndex::build_from_docs_timed(&slices, sa_rate, isa_rate, detect_dupes_min_len);
+        let parsed = parse_docs_parallel(&items);
+        (fm_res, parsed)
+    };
+
+    let (fm, fm_starts, repeated_blocks, fm_timings) = fm_res?;
+
+    let mut docs = Vec::with_capacity(items.len());
+    let mut raw_bytes = 0u64;
+    for (idx, (item, parsed)) in items.into_iter().zip(parsed_docs).enumerate() {
+        let byte_len = item.bytes.len();
+        raw_bytes += byte_len as u64;
+        docs.push(DocEntry {
+            doc_id: idx as u32,
+            path: item.path,
+            language: parsed.language,
+            sha256: item.hash,
+            fm_start: fm_starts[idx],
+            byte_len: byte_len as u32,
+            line_count: parsed.line_count,
+            est_tokens: parsed.est_tokens,
+            mtime_unix: item.mtime,
+            metadata: parsed.metadata,
+            pages: parsed.pages,
+            refs: parsed.refs,
+            line_anchors: parsed.line_anchors,
+        });
+    }
+
+    let meta = SegmentMeta {
+        segment_id: seg_id,
+        created_unix: now_unix(),
+        raw_bytes,
+        docs,
+        repeated_blocks,
+    };
+
+    let t_write = Instant::now();
+    let filename = format!("seg_{seg_id:06}.pvm");
+    let seg_path = root_dir.join(&filename);
+    let tmp_path = root_dir.join(format!("{filename}.tmp"));
+    let (file_bytes, meta_compressed_bytes, fm_serialized_bytes) = {
+        let f = File::create(&tmp_path)?;
+        let mut bw = BufWriter::with_capacity(256 * 1024, f);
+        Segment::write_pvm(&meta, &fm, &mut bw)?
+    };
+    fs::rename(&tmp_path, &seg_path)?;
+    let write_ms = t_write.elapsed().as_secs_f64() * 1000.0;
+
+    Ok(BuiltSegment {
+        filename,
+        segment: Segment {
+            meta,
+            fm,
+            file_bytes,
+            meta_compressed_bytes,
+            fm_serialized_bytes,
+        },
+        fm_timings,
+        parse_ms,
+        write_ms,
+    })
+}
+
+fn partition_pending(items: Vec<PendingDoc>, max_segment_bytes: usize) -> Vec<Vec<PendingDoc>> {
+    if max_segment_bytes == 0 || items.len() <= 1 {
+        return vec![items];
+    }
+    let total: usize = items.iter().map(|d| d.bytes.len()).sum();
+    if total <= max_segment_bytes {
+        return vec![items];
+    }
+    let mut shards: Vec<Vec<PendingDoc>> = Vec::new();
+    let mut cur: Vec<PendingDoc> = Vec::new();
+    let mut cur_bytes = 0usize;
+    for item in items {
+        let blen = item.bytes.len();
+        if !cur.is_empty() && cur_bytes.saturating_add(blen) > max_segment_bytes {
+            shards.push(cur);
+            cur = Vec::new();
+            cur_bytes = 0;
+        }
+        cur_bytes = cur_bytes.saturating_add(blen);
+        cur.push(item);
+    }
+    if !cur.is_empty() {
+        shards.push(cur);
+    }
+    shards
+}
+
 #[derive(Debug, Clone)]
 pub struct IndexOptions {
     pub sa_rate: u32,
     pub isa_rate: u32,
     pub max_file_bytes: usize,
+    /// Optional soft raw-byte cap per newly built `.pvm` segment (`0` = single segment).
+    /// When exceeded, PageVM splits documents into deterministic shards and builds `SA-IS` in parallel.
+    pub max_segment_bytes: usize,
     pub prune_deleted: bool,
     pub detect_dupes_min_len: Option<usize>,
     pub respect_gitignore: bool,
@@ -131,11 +344,28 @@ impl Default for IndexOptions {
             sa_rate: 32,
             isa_rate: 64,
             max_file_bytes: 32 * 1024 * 1024,
+            max_segment_bytes: 0,
             prune_deleted: false,
             detect_dupes_min_len: Some(120),
             respect_gitignore: true,
         }
     }
+}
+
+/// Phase-by-phase build timings (milliseconds) collected during `VmStore::index_path`.
+/// Note that `parse_ms` overlaps concurrently with FM-Index building and `lcp_dupes_ms`
+/// overlaps with `bwt_ms + wavelet_ms`. When multiple sharded segments are built in parallel,
+/// segment-level timings record the critical-path maximum across shards.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BuildPhaseTimings {
+    pub walk_ms: f64,
+    pub read_hash_ms: f64,
+    pub sais_ms: f64,
+    pub bwt_ms: f64,
+    pub lcp_dupes_ms: f64,
+    pub wavelet_ms: f64,
+    pub parse_ms: f64,
+    pub write_ms: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -148,7 +378,11 @@ pub struct IndexReport {
     pub skipped_too_large: usize,
     pub raw_bytes_indexed: u64,
     pub segment_bytes_written: u64,
+    #[serde(default)]
+    pub segments_written: usize,
     pub elapsed_ms: f64,
+    #[serde(default)]
+    pub timings: BuildPhaseTimings,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -260,13 +494,48 @@ impl VmStore {
         let manifest: Manifest = serde_json::from_slice(&fs::read(&manifest_path)?)?;
         let tombstone_set: HashSet<(u64, u32)> = manifest.tombstones.iter().copied().collect();
 
-        let mut segments = Vec::with_capacity(manifest.segments.len());
-        for seg_name in &manifest.segments {
-            let seg_path = root_dir.join(seg_name);
-            let f = File::open(&seg_path)?;
-            let seg = Segment::read_pvm(BufReader::new(f))?;
-            segments.push(seg);
-        }
+        let segments = if manifest.segments.len() > 1 && worker_count(8) > 1 {
+            let n_segs = manifest.segments.len();
+            let workers = n_segs.min(worker_count(8));
+            let next_idx = AtomicUsize::new(0);
+            let slots: Mutex<Vec<Option<Result<Segment>>>> =
+                Mutex::new((0..n_segs).map(|_| None).collect());
+            let seg_names = manifest.segments.as_slice();
+            let root_ref = root_dir.as_path();
+
+            std::thread::scope(|s| {
+                for _ in 0..workers {
+                    s.spawn(|| loop {
+                        let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if i >= n_segs {
+                            break;
+                        }
+                        let seg_path = root_ref.join(&seg_names[i]);
+                        let res = File::open(&seg_path)
+                            .map_err(PageVmError::from)
+                            .and_then(|f| {
+                                Segment::read_pvm(BufReader::with_capacity(256 * 1024, f))
+                            });
+                        slots.lock().unwrap()[i] = Some(res);
+                    });
+                }
+            });
+
+            let mut out = Vec::with_capacity(n_segs);
+            for slot in slots.into_inner().unwrap() {
+                out.push(slot.expect("every segment slot populated")?);
+            }
+            out
+        } else {
+            let mut out = Vec::with_capacity(manifest.segments.len());
+            for seg_name in &manifest.segments {
+                let seg_path = root_dir.join(seg_name);
+                let f = File::open(&seg_path)?;
+                let seg = Segment::read_pvm(BufReader::with_capacity(256 * 1024, f))?;
+                out.push(seg);
+            }
+            out
+        };
 
         let sleep_path = root_dir.join(SLEEP_CACHE_FILE);
         let sleep_state = if sleep_path.exists() {
@@ -371,12 +640,37 @@ impl VmStore {
             skipped_too_large: 0,
             raw_bytes_indexed: 0,
             segment_bytes_written: 0,
+            segments_written: 0,
             elapsed_ms: 0.0,
+            timings: BuildPhaseTimings::default(),
         };
 
+        let t_walk = Instant::now();
+        enum StoreFilter {
+            None,
+            SkipAll,
+            SkipRelPrefix(String),
+            CanonicalizeEach(PathBuf),
+        }
+
         let store_canon = fs::canonicalize(&self.root_dir).ok();
-        let mut seen_paths = HashSet::new();
-        let mut pending: Vec<(String, Vec<u8>, String, u64)> = Vec::new();
+        let source_canon = fs::canonicalize(source).ok();
+        let store_filter = match (&source_canon, &store_canon) {
+            (Some(src_c), Some(st_c)) if src_c == st_c => StoreFilter::SkipAll,
+            (Some(src_c), Some(st_c)) => match st_c.strip_prefix(src_c) {
+                Ok(rel) => {
+                    let norm = normalize_rel_path(rel);
+                    if norm.is_empty() {
+                        StoreFilter::SkipAll
+                    } else {
+                        StoreFilter::SkipRelPrefix(norm)
+                    }
+                }
+                Err(_) => StoreFilter::None,
+            },
+            (None, Some(st_c)) => StoreFilter::CanonicalizeEach(st_c.clone()),
+            _ => StoreFilter::None,
+        };
 
         let mut candidates: Vec<(String, PathBuf)> = Vec::new();
         if source.is_file() {
@@ -385,7 +679,7 @@ impl VmStore {
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_else(|| "document".to_string());
             candidates.push((name, source.to_path_buf()));
-        } else {
+        } else if !matches!(store_filter, StoreFilter::SkipAll) {
             let mut wb = WalkBuilder::new(source);
             wb.hidden(true)
                 .require_git(false)
@@ -394,15 +688,14 @@ impl VmStore {
                 .git_exclude(opts.respect_gitignore);
             for entry in wb.build().flatten() {
                 let path = entry.path();
-                if !path.is_file() {
+                let is_file = match entry.file_type() {
+                    Some(ft) if ft.is_file() => true,
+                    Some(ft) if ft.is_symlink() => path.is_file(),
+                    Some(_) => false,
+                    None => path.is_file(),
+                };
+                if !is_file {
                     continue;
-                }
-                if let Some(ref sc) = store_canon {
-                    if let Ok(pc) = fs::canonicalize(path) {
-                        if pc.starts_with(sc) {
-                            continue;
-                        }
-                    }
                 }
                 if path.extension().and_then(|s| s.to_str()) == Some("pvm") {
                     continue;
@@ -412,47 +705,85 @@ impl VmStore {
                 if rel_str.starts_with(".git/") || rel_str.starts_with(".pagevm/") {
                     continue;
                 }
+                match &store_filter {
+                    StoreFilter::SkipRelPrefix(prefix)
+                        if rel_str == *prefix
+                            || (rel_str.starts_with(prefix.as_str())
+                                && rel_str.as_bytes().get(prefix.len()) == Some(&b'/')) =>
+                    {
+                        continue;
+                    }
+                    StoreFilter::CanonicalizeEach(sc) => {
+                        if let Ok(pc) = fs::canonicalize(path) {
+                            if pc.starts_with(sc) {
+                                continue;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
                 candidates.push((rel_str, path.to_path_buf()));
             }
             candidates.sort_by(|a, b| a.0.cmp(&b.0));
         }
+        report.timings.walk_ms = t_walk.elapsed().as_secs_f64() * 1000.0;
 
-        for (rel_str, full_path) in candidates {
-            let meta = match fs::metadata(&full_path) {
-                Ok(m) => m,
-                Err(_) => continue,
-            };
-            if meta.len() as usize > opts.max_file_bytes {
-                report.skipped_too_large += 1;
-                continue;
-            }
-            let bytes = match fs::read(&full_path) {
-                Ok(b) => b,
-                Err(_) => continue,
-            };
-            if is_probably_binary(&bytes) {
-                report.skipped_binary += 1;
-                continue;
-            }
-            seen_paths.insert(rel_str.clone());
-            let hash = sha256_hex(&bytes);
-            if let Some(existing) = self.manifest.docs.get(&rel_str) {
-                if existing.sha256 == hash {
-                    report.unchanged += 1;
-                    continue;
+        let t_read = Instant::now();
+        let max_file_bytes = opts.max_file_bytes;
+        let workers = worker_count(8);
+        let scanned: Vec<ScannedFile> = if workers > 1 && candidates.len() >= 16 {
+            let n = candidates.len();
+            let chunk_len = n.div_ceil(workers);
+            std::thread::scope(|s| {
+                let handles: Vec<_> = candidates
+                    .chunks(chunk_len)
+                    .map(|chunk| {
+                        s.spawn(move || {
+                            chunk
+                                .iter()
+                                .map(|(rel_str, full_path)| {
+                                    scan_candidate(rel_str.clone(), full_path, max_file_bytes)
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                    })
+                    .collect();
+                let mut out = Vec::with_capacity(n);
+                for h in handles {
+                    out.extend(h.join().expect("file scanner thread panicked"));
                 }
-                report.updated += 1;
-            } else {
-                report.added += 1;
+                out
+            })
+        } else {
+            candidates
+                .into_iter()
+                .map(|(rel_str, full_path)| scan_candidate(rel_str, &full_path, max_file_bytes))
+                .collect()
+        };
+        report.timings.read_hash_ms = t_read.elapsed().as_secs_f64() * 1000.0;
+
+        let mut seen_paths = HashSet::with_capacity(scanned.len());
+        let mut pending: Vec<PendingDoc> = Vec::new();
+        for item in scanned {
+            match item {
+                ScannedFile::SkipErr => {}
+                ScannedFile::TooLarge => report.skipped_too_large += 1,
+                ScannedFile::Binary => report.skipped_binary += 1,
+                ScannedFile::Ready(doc) => {
+                    seen_paths.insert(doc.path.clone());
+                    if let Some(existing) = self.manifest.docs.get(&doc.path) {
+                        if existing.sha256 == doc.hash {
+                            report.unchanged += 1;
+                            continue;
+                        }
+                        report.updated += 1;
+                    } else {
+                        report.added += 1;
+                    }
+                    report.raw_bytes_indexed += doc.bytes.len() as u64;
+                    pending.push(doc);
+                }
             }
-            let mtime = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            report.raw_bytes_indexed += bytes.len() as u64;
-            pending.push((rel_str, bytes, hash, mtime));
         }
 
         if opts.prune_deleted && source.is_dir() {
@@ -475,13 +806,21 @@ impl VmStore {
         }
 
         if !pending.is_empty() {
-            let seg_bytes = self.append_segment(
-                pending,
+            let shards = partition_pending(pending, opts.max_segment_bytes);
+            let (seg_bytes, seg_count, seg_timings) = self.append_segments(
+                shards,
                 opts.sa_rate,
                 opts.isa_rate,
                 opts.detect_dupes_min_len,
             )?;
             report.segment_bytes_written = seg_bytes;
+            report.segments_written = seg_count;
+            report.timings.sais_ms = seg_timings.sais_ms;
+            report.timings.bwt_ms = seg_timings.bwt_ms;
+            report.timings.lcp_dupes_ms = seg_timings.lcp_dupes_ms;
+            report.timings.wavelet_ms = seg_timings.wavelet_ms;
+            report.timings.parse_ms = seg_timings.parse_ms;
+            report.timings.write_ms = seg_timings.write_ms;
         } else if report.pruned > 0 {
             self.manifest.updated_unix = now_unix();
             self.save_manifest()?;
@@ -502,8 +841,13 @@ impl VmStore {
         }
         let sa_rate = self.manifest.sa_rate;
         let isa_rate = self.manifest.isa_rate;
-        self.append_segment(
-            vec![(norm, bytes.to_vec(), hash, now_unix())],
+        self.append_segments(
+            vec![vec![PendingDoc {
+                path: norm,
+                bytes: bytes.to_vec(),
+                hash,
+                mtime: now_unix(),
+            }]],
             sa_rate,
             isa_rate,
             None,
@@ -527,91 +871,131 @@ impl VmStore {
         }
     }
 
-    fn append_segment(
+    fn append_segments(
         &mut self,
-        items: Vec<(String, Vec<u8>, String, u64)>,
+        shards: Vec<Vec<PendingDoc>>,
         sa_rate: u32,
         isa_rate: u32,
         detect_dupes_min_len: Option<usize>,
-    ) -> Result<u64> {
-        let seg_id = self.manifest.next_segment_id;
-        let slices: Vec<&[u8]> = items.iter().map(|(_, b, _, _)| b.as_slice()).collect();
-        let (fm, fm_starts, repeated_blocks) =
-            FmIndex::build_from_docs(&slices, sa_rate, isa_rate, detect_dupes_min_len)?;
+    ) -> Result<(u64, usize, BuildPhaseTimings)> {
+        let base_seg_id = self.manifest.next_segment_id;
+        let shard_count = shards.len();
+        let root_ref = self.root_dir.as_path();
 
-        let mut docs = Vec::with_capacity(items.len());
-        let mut raw_bytes = 0u64;
-        for (idx, (path, bytes, hash, mtime)) in items.into_iter().enumerate() {
-            let parsed = parse_document(&path, &bytes);
-            raw_bytes += bytes.len() as u64;
-            docs.push(DocEntry {
-                doc_id: idx as u32,
-                path,
-                language: parsed.language,
-                sha256: hash,
-                fm_start: fm_starts[idx],
-                byte_len: bytes.len() as u32,
-                line_count: parsed.line_count,
-                est_tokens: parsed.est_tokens,
-                mtime_unix: mtime,
-                metadata: parsed.metadata,
-                pages: parsed.pages,
-                refs: parsed.refs,
-                line_anchors: parsed.line_anchors,
+        let built_results: Vec<Result<BuiltSegment>> = if shard_count > 1 && worker_count(8) > 1 {
+            let workers = shard_count.min(worker_count(8));
+            let queue: Mutex<Vec<(usize, u64, Vec<PendingDoc>)>> = Mutex::new(
+                shards
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, docs)| (i, base_seg_id + i as u64, docs))
+                    .rev()
+                    .collect(),
+            );
+            let out_slots: Mutex<Vec<Option<Result<BuiltSegment>>>> =
+                Mutex::new((0..shard_count).map(|_| None).collect());
+
+            std::thread::scope(|s| {
+                for _ in 0..workers {
+                    s.spawn(|| loop {
+                        let task = queue.lock().unwrap().pop();
+                        let Some((idx, seg_id, docs)) = task else {
+                            break;
+                        };
+                        let res = build_and_write_segment(
+                            root_ref,
+                            seg_id,
+                            docs,
+                            sa_rate,
+                            isa_rate,
+                            detect_dupes_min_len,
+                        );
+                        out_slots.lock().unwrap()[idx] = Some(res);
+                    });
+                }
             });
-        }
 
-        let meta = SegmentMeta {
-            segment_id: seg_id,
-            created_unix: now_unix(),
-            raw_bytes,
-            docs,
-            repeated_blocks,
+            out_slots
+                .into_inner()
+                .unwrap()
+                .into_iter()
+                .map(|opt| opt.expect("every shard slot populated"))
+                .collect()
+        } else {
+            shards
+                .into_iter()
+                .enumerate()
+                .map(|(i, docs)| {
+                    build_and_write_segment(
+                        root_ref,
+                        base_seg_id + i as u64,
+                        docs,
+                        sa_rate,
+                        isa_rate,
+                        detect_dupes_min_len,
+                    )
+                })
+                .collect()
         };
 
-        let seg_filename = format!("seg_{seg_id:06}.pvm");
-        let seg_path = self.root_dir.join(&seg_filename);
-        let tmp_path = self.root_dir.join(format!("{seg_filename}.tmp"));
-        let (file_bytes, meta_compressed_bytes, fm_serialized_bytes) = {
-            let f = File::create(&tmp_path)?;
-            let mut bw = BufWriter::new(f);
-            Segment::write_pvm(&meta, &fm, &mut bw)?
-        };
-        fs::rename(&tmp_path, &seg_path)?;
-
-        // Update manifest tombstones for superseded versions.
-        for d in &meta.docs {
-            if let Some(old) = self.manifest.docs.insert(
-                d.path.clone(),
-                ManifestDocRef {
-                    segment_id: seg_id,
-                    doc_id: d.doc_id,
-                    sha256: d.sha256.clone(),
-                    byte_len: d.byte_len,
-                    mtime_unix: d.mtime_unix,
-                },
-            ) {
-                let key = (old.segment_id, old.doc_id);
-                if self.tombstone_set.insert(key) {
-                    self.manifest.tombstones.push(key);
+        let mut built: Vec<BuiltSegment> = Vec::with_capacity(shard_count);
+        let mut first_err: Option<PageVmError> = None;
+        for res in built_results {
+            match res {
+                Ok(bs) => built.push(bs),
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
                 }
             }
         }
+        if let Some(err) = first_err {
+            for bs in built {
+                let _ = fs::remove_file(self.root_dir.join(bs.filename));
+            }
+            return Err(err);
+        }
 
-        self.manifest.segments.push(seg_filename);
-        self.manifest.next_segment_id += 1;
+        let mut total_bytes = 0u64;
+        let mut timings = BuildPhaseTimings::default();
+        for bs in built {
+            let seg_id = bs.segment.meta.segment_id;
+            total_bytes += bs.segment.file_bytes;
+            timings.sais_ms = timings.sais_ms.max(bs.fm_timings.sais_ms);
+            timings.bwt_ms = timings.bwt_ms.max(bs.fm_timings.bwt_ms);
+            timings.lcp_dupes_ms = timings.lcp_dupes_ms.max(bs.fm_timings.lcp_dupes_ms);
+            timings.wavelet_ms = timings.wavelet_ms.max(bs.fm_timings.wavelet_ms);
+            timings.parse_ms = timings.parse_ms.max(bs.parse_ms);
+            timings.write_ms = timings.write_ms.max(bs.write_ms);
+
+            for d in &bs.segment.meta.docs {
+                if let Some(old) = self.manifest.docs.insert(
+                    d.path.clone(),
+                    ManifestDocRef {
+                        segment_id: seg_id,
+                        doc_id: d.doc_id,
+                        sha256: d.sha256.clone(),
+                        byte_len: d.byte_len,
+                        mtime_unix: d.mtime_unix,
+                    },
+                ) {
+                    let key = (old.segment_id, old.doc_id);
+                    if self.tombstone_set.insert(key) {
+                        self.manifest.tombstones.push(key);
+                    }
+                }
+            }
+
+            self.manifest.segments.push(bs.filename);
+            self.manifest.next_segment_id += 1;
+            self.segments.push(bs.segment);
+        }
+
         self.manifest.updated_unix = now_unix();
         self.save_manifest()?;
 
-        self.segments.push(Segment {
-            meta,
-            fm,
-            file_bytes,
-            meta_compressed_bytes,
-            fm_serialized_bytes,
-        });
-
-        Ok(file_bytes)
+        Ok((total_bytes, shard_count, timings))
     }
 
     /// Merge all active LSM segments into a single fresh compressed `.pvm` self-index,
@@ -624,17 +1008,57 @@ impl VmStore {
             return Ok((0, 0, 0));
         }
 
-        let mut live_items: Vec<(String, Vec<u8>, String, u64)> =
-            Vec::with_capacity(self.manifest.docs.len());
         let doc_paths: Vec<String> = self.manifest.docs.keys().cloned().collect();
-        for path in doc_paths {
-            if let Some((seg, doc)) = self.find_live_doc(&path) {
-                let bytes = seg
-                    .fm
-                    .extract_range(doc.fm_start, doc.fm_start + doc.byte_len);
-                live_items.push((doc.path.clone(), bytes, doc.sha256.clone(), doc.mtime_unix));
+        let workers = worker_count(8);
+        let live_items: Vec<PendingDoc> = if workers > 1 && doc_paths.len() >= 16 {
+            let this: &VmStore = self;
+            let chunk_len = doc_paths.len().div_ceil(workers);
+            std::thread::scope(|s| {
+                let handles: Vec<_> = doc_paths
+                    .chunks(chunk_len)
+                    .map(|chunk| {
+                        s.spawn(move || {
+                            let mut part = Vec::with_capacity(chunk.len());
+                            for path in chunk {
+                                if let Some((seg, doc)) = this.find_live_doc(path) {
+                                    let bytes = seg
+                                        .fm
+                                        .extract_range(doc.fm_start, doc.fm_start + doc.byte_len);
+                                    part.push(PendingDoc {
+                                        path: doc.path.clone(),
+                                        bytes,
+                                        hash: doc.sha256.clone(),
+                                        mtime: doc.mtime_unix,
+                                    });
+                                }
+                            }
+                            part
+                        })
+                    })
+                    .collect();
+                let mut out = Vec::with_capacity(doc_paths.len());
+                for h in handles {
+                    out.extend(h.join().expect("compact extractor thread panicked"));
+                }
+                out
+            })
+        } else {
+            let mut out = Vec::with_capacity(doc_paths.len());
+            for path in &doc_paths {
+                if let Some((seg, doc)) = self.find_live_doc(path) {
+                    let bytes = seg
+                        .fm
+                        .extract_range(doc.fm_start, doc.fm_start + doc.byte_len);
+                    out.push(PendingDoc {
+                        path: doc.path.clone(),
+                        bytes,
+                        hash: doc.sha256.clone(),
+                        mtime: doc.mtime_unix,
+                    });
+                }
             }
-        }
+            out
+        };
 
         let old_files = self.manifest.segments.clone();
         let sa_rate = self.manifest.sa_rate;
@@ -655,51 +1079,18 @@ impl VmStore {
         }
 
         let new_seg_id = self.manifest.next_segment_id;
-        let slices: Vec<&[u8]> = live_items.iter().map(|(_, b, _, _)| b.as_slice()).collect();
-        let (fm, fm_starts, repeated_blocks) =
-            FmIndex::build_from_docs(&slices, sa_rate, isa_rate, Some(min_dupe_len))?;
-
-        let mut docs = Vec::with_capacity(live_items.len());
-        let mut raw_bytes = 0u64;
-        for (idx, (path, bytes, hash, mtime)) in live_items.into_iter().enumerate() {
-            let parsed = parse_document(&path, &bytes);
-            raw_bytes += bytes.len() as u64;
-            docs.push(DocEntry {
-                doc_id: idx as u32,
-                path,
-                language: parsed.language,
-                sha256: hash,
-                fm_start: fm_starts[idx],
-                byte_len: bytes.len() as u32,
-                line_count: parsed.line_count,
-                est_tokens: parsed.est_tokens,
-                mtime_unix: mtime,
-                metadata: parsed.metadata,
-                pages: parsed.pages,
-                refs: parsed.refs,
-                line_anchors: parsed.line_anchors,
-            });
-        }
-
-        let meta = SegmentMeta {
-            segment_id: new_seg_id,
-            created_unix: now_unix(),
-            raw_bytes,
-            docs,
-            repeated_blocks,
-        };
-        let new_filename = format!("seg_{new_seg_id:06}.pvm");
-        let tmp_path = self.root_dir.join(format!("{new_filename}.tmp"));
-        let final_path = self.root_dir.join(&new_filename);
-        let (file_bytes, meta_compressed_bytes, fm_serialized_bytes) = {
-            let f = File::create(&tmp_path)?;
-            let mut bw = BufWriter::new(f);
-            Segment::write_pvm(&meta, &fm, &mut bw)?
-        };
-        fs::rename(&tmp_path, &final_path)?;
+        let built = build_and_write_segment(
+            &self.root_dir,
+            new_seg_id,
+            live_items,
+            sa_rate,
+            isa_rate,
+            Some(min_dupe_len),
+        )?;
+        let file_bytes = built.segment.file_bytes;
 
         let mut new_doc_map = BTreeMap::new();
-        for d in &meta.docs {
+        for d in &built.segment.meta.docs {
             new_doc_map.insert(
                 d.path.clone(),
                 ManifestDocRef {
@@ -713,20 +1104,14 @@ impl VmStore {
         }
 
         self.manifest.docs = new_doc_map;
-        self.manifest.segments = vec![new_filename];
+        self.manifest.segments = vec![built.filename];
         self.manifest.tombstones.clear();
         self.tombstone_set.clear();
         self.manifest.next_segment_id += 1;
         self.manifest.updated_unix = now_unix();
         self.save_manifest()?;
 
-        self.segments = vec![Segment {
-            meta,
-            fm,
-            file_bytes,
-            meta_compressed_bytes,
-            fm_serialized_bytes,
-        }];
+        self.segments = vec![built.segment];
 
         for f in old_files {
             let _ = fs::remove_file(self.root_dir.join(f));

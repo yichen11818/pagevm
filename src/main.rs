@@ -55,6 +55,12 @@ enum Commands {
         /// Maximum single file size in MiB.
         #[arg(long, default_value_t = 32)]
         max_file_mb: usize,
+        /// Optional soft raw-size cap per segment in MiB (`0` = single segment; >0 builds shards in parallel).
+        #[arg(long, default_value_t = 0)]
+        max_segment_mb: usize,
+        /// Skip Kasai LCP repeated-block detection during ingest (run `pagevm sleep` later for dupes).
+        #[arg(long)]
+        no_dupes: bool,
         /// Tombstone indexed files that no longer exist on disk.
         #[arg(long)]
         prune: bool,
@@ -195,6 +201,12 @@ enum Commands {
         isa_rate: u32,
         #[arg(long, default_value_t = 50)]
         queries: usize,
+        /// Optional soft raw-size cap per segment in MiB (`0` = single segment; >0 shards & builds SA-IS in parallel).
+        #[arg(long, default_value_t = 0)]
+        max_segment_mb: usize,
+        /// Skip Kasai LCP duplicate discovery during index build.
+        #[arg(long)]
+        no_dupes: bool,
     },
 }
 
@@ -225,6 +237,8 @@ fn run(cli: Cli) -> Result<()> {
             sa_rate,
             isa_rate,
             max_file_mb,
+            max_segment_mb,
+            no_dupes,
             prune,
             no_ignore,
         } => {
@@ -233,8 +247,9 @@ fn run(cli: Cli) -> Result<()> {
                 sa_rate,
                 isa_rate,
                 max_file_bytes: max_file_mb * 1024 * 1024,
+                max_segment_bytes: max_segment_mb * 1024 * 1024,
                 prune_deleted: prune,
-                detect_dupes_min_len: Some(120),
+                detect_dupes_min_len: if no_dupes { None } else { Some(120) },
                 respect_gitignore: !no_ignore,
             };
             let rep = store.index_path(&path, &opts)?;
@@ -329,7 +344,7 @@ fn run(cli: Cli) -> Result<()> {
                 println!("    │  ├─ Sample SA : {}", fmt_bytes(s.sampled_sa_bytes));
                 println!("    │  └─ Sample ISA: {}", fmt_bytes(s.sampled_isa_bytes));
                 println!(
-                    "    └─ Page Table   : {} (gzip metadata)",
+                    "    └─ Page Table   : {} (binary varint + gzip)",
                     fmt_bytes(s.page_table_compressed_bytes)
                 );
                 println!("  LCP dupe blocks   : {}", s.repeated_blocks);
@@ -826,8 +841,18 @@ fn run(cli: Cli) -> Result<()> {
             sa_rate,
             isa_rate,
             queries,
+            max_segment_mb,
+            no_dupes,
         } => {
-            run_benchmark(&path, sa_rate, isa_rate, queries, cli.json)?;
+            run_benchmark(
+                &path,
+                sa_rate,
+                isa_rate,
+                queries,
+                max_segment_mb,
+                no_dupes,
+                cli.json,
+            )?;
         }
     }
     Ok(())
@@ -866,6 +891,8 @@ fn run_benchmark(
     sa_rate: u32,
     isa_rate: u32,
     num_queries: usize,
+    max_segment_mb: usize,
+    no_dupes: bool,
     as_json: bool,
 ) -> Result<()> {
     let tmp_dir = std::env::temp_dir().join(format!("pagevm_bench_{}", process::id()));
@@ -875,7 +902,8 @@ fn run_benchmark(
     let opts = IndexOptions {
         sa_rate,
         isa_rate,
-        detect_dupes_min_len: Some(120),
+        max_segment_bytes: max_segment_mb * 1024 * 1024,
+        detect_dupes_min_len: if no_dupes { None } else { Some(120) },
         ..IndexOptions::default()
     };
 
@@ -1068,7 +1096,7 @@ fn run_benchmark(
             fmt_bytes(stats.sampled_isa_bytes)
         );
         println!(
-            "    └─ Page Table   : {} (gzip metadata)",
+            "    └─ Page Table   : {} (binary varint + gzip)",
             fmt_bytes(stats.page_table_compressed_bytes)
         );
         println!(

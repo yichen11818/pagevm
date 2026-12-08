@@ -109,15 +109,15 @@ impl HuffmanWaveletTree {
         }
         assign_codes(root, 0, 0, &raw_children, &mut codes);
 
-        // Build each internal node's bitvector in a single pass per node via streaming counters.
-        // We compute exact node lengths first so we avoid intermediate Vec<u16> copies!
         let num_nodes = raw_children.len();
         let mut node_counts = vec![0usize; num_nodes];
+        let mut code_bits = [0u64; ALPHABET_SIZE];
         for (sym, &f) in freq.iter().enumerate() {
             if f == 0 {
                 continue;
             }
             let (code, depth) = codes[sym];
+            code_bits[sym] = code;
             let mut cur = root;
             for d in 0..depth {
                 let id = cur as usize;
@@ -127,38 +127,158 @@ impl HuffmanWaveletTree {
             }
         }
 
-        let mut raw_words: Vec<Vec<u64>> = node_counts
-            .iter()
-            .map(|&cnt| vec![0u64; cnt.div_ceil(64)])
-            .collect();
-        let mut cursors = vec![0usize; num_nodes];
+        // Top-down recursive 2-way partitioning: sequential L1-friendly writes per node,
+        // skipping child buffer allocation for leaves, with fork-join parallelism on large upper subtrees.
+        struct BuildCtx<'a> {
+            raw_children: &'a [(u16, u16)],
+            node_counts: &'a [usize],
+            code_bits: &'a [u64; ALPHABET_SIZE],
+        }
 
-        for &sym in bwt {
-            let (code, depth) = unsafe { *codes.get_unchecked(sym as usize) };
-            let mut cur = root;
-            for d in 0..depth {
-                let id = cur as usize;
-                let bit = (code >> d) & 1;
-                let pos = cursors[id];
-                cursors[id] = pos + 1;
-                if bit != 0 {
-                    raw_words[id][pos >> 6] |= 1u64 << (pos & 63);
+        const PAR_MIN_LEN: usize = 65_536;
+        const PAR_MAX_DEPTH: u8 = 3;
+
+        fn partition_node(
+            ctx: &BuildCtx<'_>,
+            node_id: u16,
+            depth: u8,
+            syms: &[u16],
+        ) -> (CompactBitVec, Vec<u16>, Vec<u16>) {
+            let (left, right) = ctx.raw_children[node_id as usize];
+            let left_internal = (left & LEAF_FLAG) == 0;
+            let right_internal = (right & LEAF_FLAG) == 0;
+
+            let mut left_syms = if left_internal {
+                Vec::with_capacity(ctx.node_counts[left as usize])
+            } else {
+                Vec::new()
+            };
+            let mut right_syms = if right_internal {
+                Vec::with_capacity(ctx.node_counts[right as usize])
+            } else {
+                Vec::new()
+            };
+
+            let mut words = vec![0u64; syms.len().div_ceil(64)];
+            let mask = 1u64 << depth;
+            let mut chunks = syms.chunks_exact(64);
+            for (wi, chunk) in chunks.by_ref().enumerate() {
+                let mut w = 0u64;
+                for (bit_idx, &sym) in chunk.iter().enumerate() {
+                    let code = unsafe { *ctx.code_bits.get_unchecked(sym as usize) };
+                    if (code & mask) == 0 {
+                        if left_internal {
+                            left_syms.push(sym);
+                        }
+                    } else {
+                        w |= 1u64 << bit_idx;
+                        if right_internal {
+                            right_syms.push(sym);
+                        }
+                    }
                 }
-                let (l, r) = raw_children[id];
-                cur = if bit == 0 { l } else { r };
+                words[wi] = w;
             }
+            let rem = chunks.remainder();
+            if !rem.is_empty() {
+                let mut w = 0u64;
+                for (bit_idx, &sym) in rem.iter().enumerate() {
+                    let code = unsafe { *ctx.code_bits.get_unchecked(sym as usize) };
+                    if (code & mask) == 0 {
+                        if left_internal {
+                            left_syms.push(sym);
+                        }
+                    } else {
+                        w |= 1u64 << bit_idx;
+                        if right_internal {
+                            right_syms.push(sym);
+                        }
+                    }
+                }
+                if let Some(last) = words.last_mut() {
+                    *last = w;
+                }
+            }
+
+            let bits = CompactBitVec::from_words(syms.len(), &words);
+            (bits, left_syms, right_syms)
+        }
+
+        fn build_subtree_owned(
+            ctx: &BuildCtx<'_>,
+            node_id: u16,
+            depth: u8,
+            syms: Vec<u16>,
+            out: &mut Vec<(u16, CompactBitVec)>,
+        ) {
+            let (bits, left_syms, right_syms) = partition_node(ctx, node_id, depth, &syms);
+            drop(syms);
+            recurse_children(ctx, node_id, depth, bits, left_syms, right_syms, out);
+        }
+
+        fn recurse_children(
+            ctx: &BuildCtx<'_>,
+            node_id: u16,
+            depth: u8,
+            bits: CompactBitVec,
+            left_syms: Vec<u16>,
+            right_syms: Vec<u16>,
+            out: &mut Vec<(u16, CompactBitVec)>,
+        ) {
+            out.push((node_id, bits));
+            let (left, right) = ctx.raw_children[node_id as usize];
+            let left_internal = (left & LEAF_FLAG) == 0;
+            let right_internal = (right & LEAF_FLAG) == 0;
+            let next_depth = depth + 1;
+
+            if left_internal
+                && right_internal
+                && depth < PAR_MAX_DEPTH
+                && left_syms.len() >= PAR_MIN_LEN
+                && right_syms.len() >= PAR_MIN_LEN
+            {
+                let mut right_out = Vec::new();
+                std::thread::scope(|s| {
+                    let r_handle = s.spawn(|| {
+                        let mut ro = Vec::new();
+                        build_subtree_owned(ctx, right, next_depth, right_syms, &mut ro);
+                        ro
+                    });
+                    build_subtree_owned(ctx, left, next_depth, left_syms, out);
+                    right_out = r_handle.join().expect("wavelet builder thread panicked");
+                });
+                out.extend(right_out);
+            } else {
+                if left_internal {
+                    build_subtree_owned(ctx, left, next_depth, left_syms, out);
+                }
+                if right_internal {
+                    build_subtree_owned(ctx, right, next_depth, right_syms, out);
+                }
+            }
+        }
+
+        let ctx = BuildCtx {
+            raw_children: &raw_children,
+            node_counts: &node_counts,
+            code_bits: &code_bits,
+        };
+        let mut built: Vec<(u16, CompactBitVec)> = Vec::with_capacity(num_nodes);
+        let (root_bits, left_syms, right_syms) = partition_node(&ctx, root, 0, bwt);
+        recurse_children(&ctx, root, 0, root_bits, left_syms, right_syms, &mut built);
+
+        let mut slots: Vec<Option<CompactBitVec>> = (0..num_nodes).map(|_| None).collect();
+        for (id, bits) in built {
+            slots[id as usize] = Some(bits);
         }
 
         let nodes: Vec<WtNode> = raw_children
             .into_iter()
-            .enumerate()
-            .map(|(id, (left, right))| {
-                let words = std::mem::take(&mut raw_words[id]);
-                WtNode {
-                    left,
-                    right,
-                    bits: CompactBitVec::from_words(node_counts[id], &words),
-                }
+            .zip(slots)
+            .map(|((left, right), bits)| WtNode {
+                left,
+                right,
+                bits: bits.expect("every internal wavelet node must be built"),
             })
             .collect();
 

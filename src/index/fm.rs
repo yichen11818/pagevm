@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
@@ -26,6 +27,15 @@ pub struct FmSizeBreakdown {
     pub sampled_isa_bytes: usize,
     pub header_bytes: usize,
     pub total_bytes: usize,
+}
+
+/// Phase-by-phase build timings (milliseconds) for a single FM-Index segment.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FmBuildTimings {
+    pub sais_ms: f64,
+    pub bwt_ms: f64,
+    pub lcp_dupes_ms: f64,
+    pub wavelet_ms: f64,
 }
 
 /// Exact repeated substring block discovered directly via BWT/LCP (zero embeddings).
@@ -64,6 +74,19 @@ impl FmIndex {
         isa_rate: u32,
         detect_dupes_min_len: Option<usize>,
     ) -> Result<(Self, Vec<u32>, Vec<RepeatedBlock>)> {
+        let (fm, doc_starts, dupes, _) =
+            Self::build_from_docs_timed(docs, sa_rate, isa_rate, detect_dupes_min_len)?;
+        Ok((fm, doc_starts, dupes))
+    }
+
+    /// Same as [`Self::build_from_docs`], additionally returning per-phase build timings.
+    /// Overlaps Kasai LCP duplicate discovery concurrently with `BWT + sampled SA/ISA + Wavelet Tree`.
+    pub fn build_from_docs_timed(
+        docs: &[&[u8]],
+        sa_rate: u32,
+        isa_rate: u32,
+        detect_dupes_min_len: Option<usize>,
+    ) -> Result<(Self, Vec<u32>, Vec<RepeatedBlock>, FmBuildTimings)> {
         let sa_rate = sa_rate.max(1).next_power_of_two();
         let isa_rate = isa_rate.max(1).next_power_of_two();
 
@@ -89,53 +112,98 @@ impl FmIndex {
         text.push(SENTINEL as u32);
 
         let n = text.len();
+        let t_sais = Instant::now();
         let sa = build_suffix_array(&text, ALPHABET_SIZE);
+        let sais_ms = t_sais.elapsed().as_secs_f64() * 1000.0;
 
-        let dupes = if let Some(min_len) = detect_dupes_min_len {
-            find_repeated_blocks(&text, &sa, min_len, 64)
-        } else {
-            Vec::new()
+        let build_bwt_and_samples = |text_ref: &[u32], sa_ref: &[u32]| {
+            let t_bwt = Instant::now();
+            let mut counts = [0u32; ALPHABET_SIZE];
+            for &sym in text_ref {
+                counts[sym as usize] += 1;
+            }
+            let mut c_table = [0u32; ALPHABET_SIZE + 1];
+            for i in 0..ALPHABET_SIZE {
+                c_table[i + 1] = c_table[i] + counts[i];
+            }
+
+            let mut bwt = vec![0u16; n];
+            let sa_mask = (sa_rate - 1) as usize;
+            let isa_mask = (isa_rate - 1) as usize;
+            let sa_shift = sa_rate.trailing_zeros();
+            let isa_shift = isa_rate.trailing_zeros();
+            let mut sa_samples = vec![0u32; n.div_ceil(sa_rate as usize)];
+            let mut isa_samples = vec![0u32; n.div_ceil(isa_rate as usize)];
+
+            for (i, &pos_u32) in sa_ref.iter().enumerate() {
+                let pos = pos_u32 as usize;
+                let prev = if pos == 0 { n - 1 } else { pos - 1 };
+                bwt[i] = text_ref[prev] as u16;
+                if (i & sa_mask) == 0 {
+                    sa_samples[i >> sa_shift] = pos_u32;
+                }
+                if (pos & isa_mask) == 0 {
+                    isa_samples[pos >> isa_shift] = i as u32;
+                }
+            }
+
+            let sampled_sa = PackedInts::from_slice(&sa_samples);
+            let sampled_isa = PackedInts::from_slice(&isa_samples);
+            let bwt_ms = t_bwt.elapsed().as_secs_f64() * 1000.0;
+            (c_table, bwt, sampled_sa, sampled_isa, bwt_ms)
         };
 
-        // Prefix symbol counts C[0..=ALPHABET_SIZE].
-        let mut counts = [0u32; ALPHABET_SIZE];
-        for &sym in &text {
-            counts[sym as usize] += 1;
-        }
-        let mut c_table = [0u32; ALPHABET_SIZE + 1];
-        for i in 0..ALPHABET_SIZE {
-            c_table[i + 1] = c_table[i] + counts[i];
-        }
+        let (c_table, wavelet, sampled_sa, sampled_isa, dupes, bwt_ms, lcp_dupes_ms, wavelet_ms) =
+            if let Some(min_len) = detect_dupes_min_len {
+                let text_ref = text.as_slice();
+                let sa_ref = sa.as_slice();
+                std::thread::scope(|s| {
+                    let lcp_handle = s.spawn(move || {
+                        let t_lcp = Instant::now();
+                        let found = find_repeated_blocks(text_ref, sa_ref, min_len, 64);
+                        (found, t_lcp.elapsed().as_secs_f64() * 1000.0)
+                    });
 
-        // Build BWT and sampled SA/ISA in one pass over SA.
-        let mut bwt = vec![0u16; n];
-        let sa_mask = (sa_rate - 1) as usize;
-        let isa_mask = (isa_rate - 1) as usize;
-        let sa_samples_len = n.div_ceil(sa_rate as usize);
-        let isa_samples_len = n.div_ceil(isa_rate as usize);
-        let mut sa_samples = vec![0u32; sa_samples_len];
-        let mut isa_samples = vec![0u32; isa_samples_len];
+                    let (c_table, bwt, sampled_sa, sampled_isa, bwt_ms) =
+                        build_bwt_and_samples(text_ref, sa_ref);
+                    let t_wt = Instant::now();
+                    let wavelet = HuffmanWaveletTree::build(&bwt);
+                    let wavelet_ms = t_wt.elapsed().as_secs_f64() * 1000.0;
+                    drop(bwt);
 
-        for (i, &pos_u32) in sa.iter().enumerate() {
-            let pos = pos_u32 as usize;
-            let prev = if pos == 0 { n - 1 } else { pos - 1 };
-            bwt[i] = text[prev] as u16;
-            if (i & sa_mask) == 0 {
-                sa_samples[i >> sa_rate.trailing_zeros()] = pos_u32;
-            }
-            if (pos & isa_mask) == 0 {
-                isa_samples[pos >> isa_rate.trailing_zeros()] = i as u32;
-            }
-        }
-
-        drop(sa);
-        drop(text);
-
-        let wavelet = HuffmanWaveletTree::build(&bwt);
-        drop(bwt);
-
-        let sampled_sa = PackedInts::from_slice(&sa_samples);
-        let sampled_isa = PackedInts::from_slice(&isa_samples);
+                    let (dupes, lcp_dupes_ms) =
+                        lcp_handle.join().expect("LCP duplicate thread panicked");
+                    (
+                        c_table,
+                        wavelet,
+                        sampled_sa,
+                        sampled_isa,
+                        dupes,
+                        bwt_ms,
+                        lcp_dupes_ms,
+                        wavelet_ms,
+                    )
+                })
+            } else {
+                let (c_table, bwt, sampled_sa, sampled_isa, bwt_ms) =
+                    build_bwt_and_samples(&text, &sa);
+                drop(sa);
+                drop(text);
+                let t_wt = Instant::now();
+                let wavelet = HuffmanWaveletTree::build(&bwt);
+                let wavelet_ms = t_wt.elapsed().as_secs_f64() * 1000.0;
+                drop(bwt);
+                (
+                    c_table,
+                    wavelet,
+                    sampled_sa,
+                    sampled_isa,
+                    Vec::new(),
+                    bwt_ms,
+                    0.0,
+                    wavelet_ms,
+                )
+            };
 
         let fm = Self {
             total_len: n as u32,
@@ -146,8 +214,14 @@ impl FmIndex {
             sampled_sa,
             sampled_isa,
         };
+        let timings = FmBuildTimings {
+            sais_ms,
+            bwt_ms,
+            lcp_dupes_ms,
+            wavelet_ms,
+        };
 
-        Ok((fm, doc_starts, dupes))
+        Ok((fm, doc_starts, dupes, timings))
     }
 
     #[inline]
@@ -169,7 +243,10 @@ impl FmIndex {
     #[inline]
     fn lf_step(&self, row: u32) -> (u16, u32) {
         let (sym, r) = self.wavelet.access_and_rank(row);
-        (sym, self.c_table[sym as usize] + r)
+        // SAFETY: `HuffmanWaveletTree` validates all leaf symbols are `< ALPHABET_SIZE` on build & load,
+        // and `self.c_table` has length `ALPHABET_SIZE + 1`.
+        let base = unsafe { *self.c_table.get_unchecked(sym as usize) };
+        (sym, base + r)
     }
 
     /// Exact backward search returning half-open suffix array range `[lo, hi)`.

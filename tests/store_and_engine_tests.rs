@@ -334,3 +334,66 @@ fn test_json_sql_ts_parsers_camelcase_and_parent_rollup() {
 
     let _ = fs::remove_dir_all(&store_dir);
 }
+
+#[test]
+fn test_parallel_sharded_segments_no_dupes_export_and_compact() {
+    let src = temp_dir("shard_src");
+    let store_dir = temp_dir("shard_store");
+    let export_dir = temp_dir("shard_export");
+
+    let mut originals = Vec::new();
+    for i in 0..24 {
+        let name = format!("doc_{i:02}.md");
+        let body = format!(
+            "# Document {i}\n\n## Details\nSHARED_MARKER_TOKEN appears here for doc {i}.\n{}\nUNIQUE_TAG_{i:02}\n",
+            format!("Payload line for document {i} testing parallel sharded SA-IS indexing.\n").repeat(20)
+        );
+        fs::write(src.join(&name), &body).unwrap();
+        originals.push((name, body));
+    }
+
+    let mut store = VmStore::open_or_create(&store_dir, 16, 32).unwrap();
+    let opts = IndexOptions {
+        sa_rate: 16,
+        isa_rate: 32,
+        max_segment_bytes: 8 * 1024, // force multiple parallel shards
+        detect_dupes_min_len: None,  // --no-dupes mode
+        ..IndexOptions::default()
+    };
+    let rep = store.index_path(&src, &opts).unwrap();
+    assert_eq!(rep.added, 24);
+    assert!(
+        rep.segments_written >= 3,
+        "expected >= 3 parallel shards, got {}",
+        rep.segments_written
+    );
+    assert_eq!(store.stats().segment_count, rep.segments_written);
+    assert_eq!(store.stats().repeated_blocks, 0);
+
+    // Parallel cold reload from disk
+    let mut reloaded = VmStore::open(&store_dir).unwrap();
+    assert_eq!(reloaded.stats().segment_count, rep.segments_written);
+    assert_eq!(reloaded.count("SHARED_MARKER_TOKEN", false), 24);
+    assert_eq!(reloaded.count("UNIQUE_TAG_17", false), 1);
+
+    // Lossless export roundtrip across all shards
+    let exp = reloaded.export_all(&export_dir, true).unwrap();
+    assert_eq!(exp.docs_exported, 24);
+    assert_eq!(exp.sha256_verified, 24);
+    assert_eq!(exp.sha256_mismatches, 0);
+    for (name, body) in &originals {
+        assert_eq!(&fs::read_to_string(export_dir.join(name)).unwrap(), body);
+    }
+
+    // Parallel compact merges all shards into 1 lossless segment
+    let (old_segs, _, new_bytes) = reloaded.compact(120).unwrap();
+    assert_eq!(old_segs, rep.segments_written);
+    assert!(new_bytes > 0);
+    assert_eq!(reloaded.stats().segment_count, 1);
+    assert_eq!(reloaded.count("SHARED_MARKER_TOKEN", false), 24);
+    assert_eq!(reloaded.read_doc("doc_05.md").unwrap(), originals[5].1);
+
+    let _ = fs::remove_dir_all(&src);
+    let _ = fs::remove_dir_all(&store_dir);
+    let _ = fs::remove_dir_all(&export_dir);
+}
