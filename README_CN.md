@@ -8,13 +8,32 @@
 *像操作系统管理虚拟内存一样，从比原文还小的 FM-Index 中按需换入完整结构页。*
 
 [![CI](https://github.com/yichen11818/pagevm/actions/workflows/ci.yml/badge.svg)](https://github.com/yichen11818/pagevm/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/yichen11818/pagevm?color=34d399)](https://github.com/yichen11818/pagevm/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-34d399.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-单二进制%20(~6.4%20MiB)-38bdf8.svg)](Cargo.toml)
 [![MCP](https://img.shields.io/badge/MCP-17%20个原生工具-fbbf24.svg)](#一键接入-mcp-server)
 
 [English](README.md) | **简体中文**
 
+<br/>
+
+<img src="docs/assets/demo.gif" alt="PageVM 实测终端演示：索引 3,276 个文件压到 38.6%、删除源文件、微秒级中英文检索、校验逐字引文、100% SHA-256 无损还原" width="100%" />
+
+<sub>基于 <code>hello-algo</code>（3,276 文件 / 8.44 MiB）的真实 <code>pagevm v0.2.0</code> 输出：压至 <b>3.26 MiB（原文 38.6%）</b>、删掉全部源文件后仍可微秒级精确与无分词中文检索，并 <b>3,276/3,276 SHA-256</b> 逐字节无损还原。</sub>
+
 </div>
+
+**一行安装预编译单二进制**（无需安装 Rust，自动校验 SHA-256）：
+
+```bash
+# macOS (Apple Silicon / Intel) & Linux (x86_64)
+curl -fsSL https://raw.githubusercontent.com/yichen11818/pagevm/main/scripts/install.sh | sh
+```
+
+```powershell
+# Windows (x86_64 PowerShell)
+irm https://raw.githubusercontent.com/yichen11818/pagevm/main/scripts/install.ps1 | iex
+```
 
 ---
 
@@ -54,7 +73,24 @@
 | `new-api` (`SA/64`, 8 分片*) | 2,802 | 23,824 | 28.05 MiB | **12.22 MiB (43.6%)** | 11.26 MiB (40.1%) | **0.89 s (31.6 MiB/s)** | **8.4 ms** | **2,802 / 2,802** | 41.2 µs | 1,518.6 µs | 9,991.2 µs | 242.5× |
 
 > *\*开启 `--max-segment-mb 4` 后自动分片并行构建 `SA-IS`（**0.89 s / 31.6 MiB/s**，加 `--no-dupes` 可达 **0.72 s / 38.8 MiB/s**），并行冷加载仅 **8.4 ms**；空闲时执行 `pagevm sleep` 即可合并回单段恢复个位数微秒 `count()`。*
-> 当语料体积增长 **57 倍**（`502 KiB → 28.05 MiB`）时，线性扫描耗时暴涨 **69 倍**（`150 µs → 10,302 µs`），而单段 FM-Index `count()` 始终停留在**个位数微秒（`2.0 µs → 5.9 µs`）**。详见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)（含各阶段构建耗时 Profiler、`p95` 与 `v0.1.0 → v0.2.0` 对比）。
+> 当语料体积增长 **57 倍**（`502 KiB → 28.05 MiB`）时，线性扫描耗时暴涨 **69 倍**（`150 µs → 10,302 µs`），而单段 FM-Index `count()` 始终停留在**个位数微秒（`2.0 µs → 5.9 µs`）**。
+
+### 横向实测：vs SQLite FTS5 & `ripgrep`（完全相同的文件集）
+
+可通过 `python scripts/bench_compare.py <目录>` 复现（每类 20 条真实查询：整词标识符 / 词内任意中段子串 / 无分词 3 字中文；SQLite `3.50.4`，PageVM `SA/64 ISA/128`）：
+
+| 语料库 | 自包含引擎 | 总磁盘占用 | 占原文比 | 建库耗时 | 内存热查 `p50` | 整词 | 任意中段子串 | 无分词中文 |
+| :--- | :--- | ---: | ---: | ---: | ---: | :---: | :---: | :---: |
+| `hello-algo` (`8.44 MiB`) | **PageVM `.pvm`（单段）** | **3.26 MiB** | **38.6%** | 1.20 s *(分片 0.52 s)* | **3.4 µs** | **20/20** | **20/20** | **20/20** |
+| `hello-algo` (`8.44 MiB`) | SQLite FTS5 (`unicode61`) | 16.15 MiB | 191.3% (5.0×) | **0.19 s** | 171.8 µs | 18/20 | 0/20 | 1/20 |
+| `hello-algo` (`8.44 MiB`) | SQLite FTS5 (`trigram`) | 35.14 MiB | 416.3% (**10.8×**) | 1.14 s | 240.1 µs (**70×**) | 20/20 | 20/20 | 20/20 |
+| `hello-algo` (`8.44 MiB`) | `ripgrep` (`rg -F -c`) | 8.44 MiB | 100.0% (2.6×) | **0 s** | *168.5 ms CLI* | exact | exact | exact |
+| `new-api` (`28.05 MiB`) | **PageVM `.pvm`（单段）** | **11.72 MiB** | **41.8%** | 3.44 s *(分片 0.85 s)* | **5.5 µs** | **20/20** | **20/20** | **20/20** |
+| `new-api` (`28.05 MiB`) | SQLite FTS5 (`unicode61`) | 42.75 MiB | 152.4% (3.6×) | **0.61 s** | 206.8 µs | 7/20 | 0/20 | 1/20 |
+| `new-api` (`28.05 MiB`) | SQLite FTS5 (`trigram`) | 98.25 MiB | 350.2% (**8.4×**) | 4.00 s | 675.7 µs (**123×**) | 20/20 | 20/20 | 20/20 |
+| `new-api` (`28.05 MiB`) | `ripgrep` (`rg -F -c`) | 28.05 MiB | 100.0% (2.4×) | **0 s** | *180.8 ms CLI* | exact | exact | exact |
+
+<sub>完整说明见 <a href="docs/BENCHMARKS.md">docs/BENCHMARKS.md</a>（包含单次冷启动 CLI 延迟 <code>45–66 ms</code> vs MCP/HTTP 常驻 <code>3–6 µs</code>、8 阶段构建 Profiler、<code>unicode61</code> 分词差异，以及 <code>ripgrep</code> / FTS5 各自更适合的场景）。</sub>
 
 ---
 
@@ -71,46 +107,58 @@
 
 ## 30 秒快速上手
 
+也可直接从 [GitHub Releases](https://github.com/yichen11818/pagevm/releases/latest) 下载预编译包，或从源码编译：
+
 ```bash
 git clone https://github.com/yichen11818/pagevm.git
 cd pagevm
-cargo build --release
+cargo install --path .
 
 # 1. 建库（零 LLM 调用，多核并行，自动遵守 .gitignore）
-./target/release/pagevm index ./examples/sample_kb
+pagevm index ./examples/sample_kb
 # 大型仓库可开启多核分片 SA-IS 加速（最高 ~39 MiB/s；后续可用 `pagevm sleep` 合并回单段）：
-# ./target/release/pagevm index /path/to/large-repo --sa-rate 64 --isa-rate 128 --max-segment-mb 4 --no-dupes
+# pagevm index /path/to/large-repo --sa-rate 64 --isa-rate 128 --max-segment-mb 4 --no-dupes
 
 # 2. 查看压缩率与 FM-Index 字节构成
-./target/release/pagevm stat
+pagevm stat
 
 # 3. 浏览零切块原生结构页表
-./target/release/pagevm tree
+pagevm tree
 
 # 4. 零向量结构页排序 & 中英文精确/正则/续写检索
-./target/release/pagevm search "Ed25519 access token TTL"
-./target/release/pagevm search "15 分钟" --exact
-./target/release/pagevm search "ERR_[A-Z_]+_[0-9]+" --regex
-./target/release/pagevm search "ERR_" --next
+pagevm search "Ed25519 access token TTL"
+pagevm search "15 分钟" --exact
+pagevm search "ERR_[A-Z_]+_[0-9]+" --regex
+pagevm search "ERR_" --next
 
 # 5. 直接从压缩 BWT 无损还原单页，或一键恢复整个知识库并校验 SHA-256
-./target/release/pagevm read "rfc_002_auth_v2.md#p4"
-./target/release/pagevm export ./restored_kb
+pagevm read "rfc_002_auth_v2.md#p4"
+pagevm export ./restored_kb
 
 # 6. 校验逐字引文（防幻觉）
-./target/release/pagevm verify "15 minutes"
+pagevm verify "15 minutes"
 
 # 7. 运行 Sleep-time 离线压缩、LCP 重复检测、版本冲突识别 & 导出 Living Wiki
-./target/release/pagevm sleep --min-dupe-len 100
-./target/release/pagevm dupes
+pagevm sleep --min-dupe-len 100
+pagevm dupes
 
 # 8. 离线证据包（无需 API Key）或接入任意 OpenAI 兼容模型（DeepSeek/Gemini/Ollama/vLLM）
-./target/release/pagevm ask "令牌过期时间从 v1 到 v2 有什么变化？" --no-llm
-# OPENAI_API_KEY="sk-..." ./target/release/pagevm ask "对比 auth v1 和 v2 的令牌有效期与错误码"
+pagevm ask "令牌过期时间从 v1 到 v2 有什么变化？" --no-llm
+# OPENAI_API_KEY="sk-..." pagevm ask "对比 auth v1 和 v2 的令牌有效期与错误码"
 
 # 9. 启动内置暗色 Web Inspector 与 REST API
-./target/release/pagevm serve --port 7420
+pagevm serve --port 7420
 ```
+
+---
+
+## 内置暗色 Web Inspector（`pagevm serve`）
+
+零 Node/npm 依赖的单二进制可视化工作台，内置存储压缩构成条、高亮结构页检索（`/` 快捷键）、页表目录树、RLM 沙箱控制台、LCP 重复块巡检、MemR³ 工作内存分页器（含 `Evict GC`）与实时 FM-Index 引文核验：
+
+<p align="center">
+  <img src="docs/assets/web-inspector.png" alt="PageVM 内置暗色 Web Inspector 界面截图：展示高亮检索片段、55.9% 压缩率构成条、VERIFIED FM-Index 引文徽章与驻留工作内存页" width="100%" />
+</p>
 
 ---
 

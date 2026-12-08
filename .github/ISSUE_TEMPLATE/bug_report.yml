@@ -1,0 +1,31 @@
+name: Bug report
+description: Report an unexpected crash, wrong count/search result, or build issue.
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Concise description of the bug and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Exact `pagevm` commands or minimal sample file snippet.
+      render: bash
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      placeholder: "e.g. pagevm 0.2.0, Ubuntu 24.04 x86_64 (or macOS arm64 / Windows 11)"
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Error output / logs
+      render: text

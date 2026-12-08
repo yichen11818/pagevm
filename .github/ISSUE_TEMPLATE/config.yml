@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Discussions & Q&A
+    url: https://github.com/yichen11818/pagevm/discussions
+    about: Ask usage questions, share benchmarks on your own repos, or brainstorm architecture ideas.

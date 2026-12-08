@@ -8,13 +8,32 @@
 *Mount intact structural pages straight from a compressed FM-Index smaller than your raw text.*
 
 [![CI](https://github.com/yichen11818/pagevm/actions/workflows/ci.yml/badge.svg)](https://github.com/yichen11818/pagevm/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/yichen11818/pagevm?color=34d399)](https://github.com/yichen11818/pagevm/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-34d399.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-Single%20Binary%20(~6.4%20MiB)-38bdf8.svg)](Cargo.toml)
 [![MCP](https://img.shields.io/badge/MCP-17%20Native%20Tools-fbbf24.svg)](#drop-in-mcp-server)
 
 **English** | [简体中文](README_CN.md)
 
+<br/>
+
+<img src="docs/assets/demo.gif" alt="PageVM real terminal demo: index 3,276 docs to 38.6%, delete originals, search in microseconds, verify quote, restore 100% losslessly" width="100%" />
+
+<sub>Real <code>pagevm v0.2.0</code> output on <code>hello-algo</code> (3,276 files, 8.44 MiB): compressed to <b>3.26 MiB (38.6%)</b>, originals deleted, searched across English &amp; unsegmented CJK in microseconds, and restored byte-for-byte with <b>3,276/3,276 SHA-256</b> verification.</sub>
+
 </div>
+
+**One-line install** (prebuilt single binary — no Rust toolchain required, SHA-256 verified):
+
+```bash
+# macOS (Apple Silicon / Intel) & Linux (x86_64)
+curl -fsSL https://raw.githubusercontent.com/yichen11818/pagevm/main/scripts/install.sh | sh
+```
+
+```powershell
+# Windows (x86_64 PowerShell)
+irm https://raw.githubusercontent.com/yichen11818/pagevm/main/scripts/install.ps1 | iex
+```
 
 ---
 
@@ -54,7 +73,24 @@ All numbers below were measured directly with `pagevm bench` (`v0.2.0` Rust rele
 | `new-api` (`SA/64`, 8 seg*) | 2,802 | 23,824 | 28.05 MiB | **12.22 MiB (43.6%)** | 11.26 MiB (40.1%) | **0.89 s (31.6 MiB/s)** | **8.4 ms** | **2,802 / 2,802** | 41.2 µs | 1,518.6 µs | 9,991.2 µs | 242.5× |
 
 > *\*With `--max-segment-mb 4`, `SA-IS` shards across CPU cores (**0.89 s / 31.6 MiB/s**, or **0.72 s / 38.8 MiB/s** with `--no-dupes`) and cold-loads in **8.4 ms**; run `pagevm sleep` offline anytime to compact back to 1 segment for single-digit microsecond `count()`.*
-> Across a **57×** jump in corpus size (`502 KiB → 28.05 MiB`), full linear scan latency grew **69×** (`150 µs → 10,302 µs`), while single-segment FM-Index `count()` stayed in **single-digit microseconds (`2.0 µs → 5.9 µs`)**. Reproduce on any folder with `pagevm bench <path>`. See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for per-phase build timings, `raw_locate(10)`, `p95`, and `v0.1.0` → `v0.2.0` progression.
+> Across a **57×** jump in corpus size (`502 KiB → 28.05 MiB`), full linear scan latency grew **69×** (`150 µs → 10,302 µs`), while single-segment FM-Index `count()` stayed in **single-digit microseconds (`2.0 µs → 5.9 µs`)**. Reproduce on any folder with `pagevm bench <path>`.
+
+### Head-to-Head vs SQLite FTS5 & `ripgrep` (Same Exact Files)
+
+Reproducible via `python scripts/bench_compare.py <dir>` (`20` whole identifiers + `20` interior substrings + `20` unsegmented 3-char CJK phrases; SQLite `3.50.4`, PageVM `SA/64 ISA/128`):
+
+| Corpus | Self-Contained Engine | Total Disk | `% Raw` | Build | Warm In-RAM `p50` | Whole | Mid-Word | CJK |
+| :--- | :--- | ---: | ---: | ---: | ---: | :---: | :---: | :---: |
+| `hello-algo` (`8.44 MiB`) | **PageVM `.pvm` (1 seg)** | **3.26 MiB** | **38.6%** | 1.20 s *(0.52 s sharded)* | **3.4 µs** | **20/20** | **20/20** | **20/20** |
+| `hello-algo` (`8.44 MiB`) | SQLite FTS5 (`unicode61`) | 16.15 MiB | 191.3% (5.0×) | **0.19 s** | 171.8 µs | 18/20 | 0/20 | 1/20 |
+| `hello-algo` (`8.44 MiB`) | SQLite FTS5 (`trigram`) | 35.14 MiB | 416.3% (**10.8×**) | 1.14 s | 240.1 µs (**70×**) | 20/20 | 20/20 | 20/20 |
+| `hello-algo` (`8.44 MiB`) | `ripgrep` (`rg -F -c`) | 8.44 MiB | 100.0% (2.6×) | **0 s** | *168.5 ms CLI* | exact | exact | exact |
+| `new-api` (`28.05 MiB`) | **PageVM `.pvm` (1 seg)** | **11.72 MiB** | **41.8%** | 3.44 s *(0.85 s sharded)* | **5.5 µs** | **20/20** | **20/20** | **20/20** |
+| `new-api` (`28.05 MiB`) | SQLite FTS5 (`unicode61`) | 42.75 MiB | 152.4% (3.6×) | **0.61 s** | 206.8 µs | 7/20 | 0/20 | 1/20 |
+| `new-api` (`28.05 MiB`) | SQLite FTS5 (`trigram`) | 98.25 MiB | 350.2% (**8.4×**) | 4.00 s | 675.7 µs (**123×**) | 20/20 | 20/20 | 20/20 |
+| `new-api` (`28.05 MiB`) | `ripgrep` (`rg -F -c`) | 28.05 MiB | 100.0% (2.4×) | **0 s** | *180.8 ms CLI* | exact | exact | exact |
+
+<sub>See <a href="docs/BENCHMARKS.md">docs/BENCHMARKS.md</a> for cold CLI latencies (<code>45–66 ms</code> for single-shot <code>pagevm count</code> incl. CRC32 reload vs <code>3–6 µs</code> resident in MCP/HTTP), full per-phase build profiler numbers, <code>unicode61</code> tokenization caveats, and an honest breakdown of where <code>ripgrep</code> and FTS5 win.</sub>
 
 ---
 
@@ -90,16 +126,23 @@ PageVM synthesizes four recent papers into one cohesive, model-agnostic systems 
 
 ### Install / Build
 
+**Prebuilt binaries (recommended, SHA-256 verified):**
+
+```bash
+# macOS (arm64 / x86_64) & Linux (x86_64)
+curl -fsSL https://raw.githubusercontent.com/yichen11818/pagevm/main/scripts/install.sh | sh
+```
+
+```powershell
+# Windows (x86_64 PowerShell)
+irm https://raw.githubusercontent.com/yichen11818/pagevm/main/scripts/install.ps1 | iex
+```
+
+Or download archives directly from [GitHub Releases](https://github.com/yichen11818/pagevm/releases/latest), or build from source:
+
 ```bash
 git clone https://github.com/yichen11818/pagevm.git
 cd pagevm
-cargo build --release
-# Single standalone binary: ./target/release/pagevm (or pagevm.exe on Windows)
-```
-
-Or install globally via Cargo:
-
-```bash
 cargo install --path .
 ```
 
@@ -153,6 +196,16 @@ pagevm ask "Compare auth v1 and v2 token lifetime and cite exact error codes" --
 pagevm serve --port 7420
 # Open http://127.0.0.1:7420
 ```
+
+---
+
+## Embedded Web Inspector (`pagevm serve`)
+
+Single-binary dark-mode workstation with zero Node/npm runtime — live stacked compression meter, highlighted structural page search (`/` shortcut), Page Table tree explorer, RLM console, LCP duplicate inspector, MemR³ working-memory RAM pager with `Evict GC`, and instant FM-Index verbatim quote verifier:
+
+<p align="center">
+  <img src="docs/assets/web-inspector.png" alt="PageVM Embedded Web Inspector UI showing highlighted search snippets, 55.9% self-index compression bar, VERIFIED FM-Index quote badge, and resident pages in working RAM" width="100%" />
+</p>
 
 ---
 
