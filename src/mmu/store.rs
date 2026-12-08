@@ -222,6 +222,16 @@ pub struct ResolvedDuplicate {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportReport {
+    pub out_dir: String,
+    pub docs_exported: usize,
+    pub bytes_written: u64,
+    pub sha256_verified: usize,
+    pub sha256_mismatches: usize,
+    pub elapsed_ms: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LinkSummary {
     pub doc_path: String,
     pub outgoing: Vec<CrossRef>,
@@ -1002,6 +1012,90 @@ impl VmStore {
             }
         }
         total
+    }
+
+    /// Fast pure FM-Index backward search returning `(total_raw_matches, up_to_limit_(seg_id, offset))`
+    /// without extracting line numbers or UTF-8 context snippets.
+    pub fn locate_raw_offsets(&self, pattern: &str, limit: usize) -> (u32, Vec<(u64, u32)>) {
+        let pat = pattern.as_bytes();
+        if pat.is_empty() || limit == 0 {
+            return (0, Vec::new());
+        }
+        let mut total = 0u32;
+        let mut out = Vec::new();
+        for seg in &self.segments {
+            let sid = seg.meta.segment_id;
+            let remaining = limit.saturating_sub(out.len());
+            let (cnt, offsets) = Self::seg_search(seg, pat, false, remaining);
+            total = total.saturating_add(cnt);
+            for off in offsets {
+                out.push((sid, off));
+            }
+        }
+        (total, out)
+    }
+
+    /// Losslessly reconstruct every live document straight from the compressed `.pvm` BWT
+    /// into `out_dir` with optional SHA-256 verification and strict path-traversal guards.
+    pub fn export_all(
+        &self,
+        out_dir: impl AsRef<Path>,
+        verify_sha256: bool,
+    ) -> Result<ExportReport> {
+        let t0 = Instant::now();
+        let root = out_dir.as_ref();
+        fs::create_dir_all(root)?;
+
+        let mut docs_exported = 0usize;
+        let mut bytes_written = 0u64;
+        let mut sha256_verified = 0usize;
+        let mut sha256_mismatches = 0usize;
+
+        for seg in &self.segments {
+            let sid = seg.meta.segment_id;
+            for doc in &seg.meta.docs {
+                if !self.is_live(sid, doc.doc_id) {
+                    continue;
+                }
+                let rel = Path::new(&doc.path);
+                if rel.is_absolute()
+                    || rel
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    return Err(PageVmError::Format(format!(
+                        "refusing to export unsafe document path: {}",
+                        doc.path
+                    )));
+                }
+                let dest = root.join(rel);
+                if let Some(parent) = dest.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let raw = seg
+                    .fm
+                    .extract_range(doc.fm_start, doc.fm_start + doc.byte_len);
+                if verify_sha256 {
+                    if sha256_hex(&raw) == doc.sha256 {
+                        sha256_verified += 1;
+                    } else {
+                        sha256_mismatches += 1;
+                    }
+                }
+                fs::write(&dest, &raw)?;
+                docs_exported += 1;
+                bytes_written += raw.len() as u64;
+            }
+        }
+
+        Ok(ExportReport {
+            out_dir: root.display().to_string(),
+            docs_exported,
+            bytes_written,
+            sha256_verified,
+            sha256_mismatches,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        })
     }
 
     /// Locate up to `limit` exact (or ASCII case-insensitive) occurrences with line/page metadata.

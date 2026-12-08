@@ -316,5 +316,21 @@ fn test_json_sql_ts_parsers_camelcase_and_parent_rollup() {
         "expected parent section guide.md#p1 to aggregate sibling hits: {rollup_hits:?}"
     );
 
+    // Lossless export roundtrip straight from compressed .pvm self-index
+    let export_dir = temp_dir("exported");
+    let exp = store.export_all(&export_dir, true).unwrap();
+    assert_eq!(exp.docs_exported, 4);
+    assert_eq!(exp.sha256_verified, 4);
+    assert_eq!(exp.sha256_mismatches, 0);
+    assert_eq!(
+        fs::read_to_string(export_dir.join("db/schema.sql")).unwrap(),
+        schema_sql
+    );
+    assert_eq!(
+        fs::read_to_string(export_dir.join("package.json")).unwrap(),
+        pkg_json
+    );
+    let _ = fs::remove_dir_all(&export_dir);
+
     let _ = fs::remove_dir_all(&store_dir);
 }

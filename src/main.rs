@@ -178,6 +178,14 @@ enum Commands {
         #[arg(long, default_value_t = 16384)]
         budget: u32,
     },
+    /// Losslessly restore all live documents straight from the compressed .pvm self-index to a directory.
+    Export {
+        /// Destination directory to restore original files into.
+        out_dir: PathBuf,
+        /// Skip per-file SHA-256 verification.
+        #[arg(long)]
+        no_verify: bool,
+    },
     /// Run a reproducible benchmark on a directory (compression, throughput, latency vs linear scan, 100% lossless check).
     Bench {
         path: PathBuf,
@@ -446,6 +454,7 @@ fn run(cli: Cli) -> Result<()> {
                     );
                 } else {
                     println!("{} regex hits ({} µs):", hits.len(), us);
+                    let hl_re = regex::Regex::new(&query).ok();
                     for h in hits {
                         println!(
                             "  {} L{}:{} [{}]",
@@ -454,7 +463,15 @@ fn run(cli: Cli) -> Result<()> {
                             h.col,
                             h.page_title.dimmed()
                         );
-                        println!("    {}", h.snippet);
+                        let shown = match hl_re {
+                            Some(ref r) => r
+                                .replace_all(&h.snippet, |c: &regex::Captures| {
+                                    c[0].yellow().bold().to_string()
+                                })
+                                .into_owned(),
+                            None => h.snippet,
+                        };
+                        println!("    {shown}");
                     }
                 }
             } else if exact {
@@ -482,7 +499,7 @@ fn run(cli: Cli) -> Result<()> {
                             h.col,
                             h.page_title.dimmed()
                         );
-                        println!("    {}", h.snippet);
+                        println!("    {}", highlight_cli(&h.snippet, &[query.as_str()]));
                     }
                 }
             } else {
@@ -778,6 +795,32 @@ fn run(cli: Cli) -> Result<()> {
             let store = VmStore::open(&cli.store)?;
             http::run_http_server(store, &host, port, budget)?;
         }
+        Commands::Export { out_dir, no_verify } => {
+            let store = VmStore::open(&cli.store)?;
+            let rep = store.export_all(&out_dir, !no_verify)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else {
+                println!(
+                    "{} restored {} doc(s) ({}) straight from compressed BWT into {} in {:.1} ms",
+                    "✓".green().bold(),
+                    rep.docs_exported,
+                    fmt_bytes(rep.bytes_written),
+                    rep.out_dir,
+                    rep.elapsed_ms
+                );
+                if !no_verify {
+                    println!(
+                        "  SHA-256 verified: {} ok, {} mismatch(es)",
+                        rep.sha256_verified.to_string().green().bold(),
+                        rep.sha256_mismatches
+                    );
+                }
+            }
+            if rep.sha256_mismatches > 0 {
+                process::exit(2);
+            }
+        }
         Commands::Bench {
             path,
             sa_rate,
@@ -788,6 +831,26 @@ fn run(cli: Cli) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn highlight_cli(snippet: &str, terms: &[&str]) -> String {
+    let mut pats: Vec<String> = terms
+        .iter()
+        .filter(|t| t.len() >= 2)
+        .map(|t| regex::escape(t))
+        .collect();
+    if pats.is_empty() {
+        return snippet.to_string();
+    }
+    pats.sort_by_key(|p| std::cmp::Reverse(p.len()));
+    let pat = format!("(?i)({})", pats.join("|"));
+    let Ok(re) = regex::Regex::new(&pat) else {
+        return snippet.to_string();
+    };
+    re.replace_all(snippet, |caps: &regex::Captures| {
+        caps[0].yellow().bold().to_string()
+    })
+    .into_owned()
 }
 
 fn percentile(sorted: &[f64], p: f64) -> f64 {
@@ -865,6 +928,7 @@ fn run_benchmark(
         .collect();
 
     let mut fm_count_us = Vec::new();
+    let mut fm_raw_locate_us = Vec::new();
     let mut fm_locate_us = Vec::new();
     let mut page_search_us = Vec::new();
     let mut linear_scan_us = Vec::new();
@@ -873,6 +937,10 @@ fn run_benchmark(
         let t = Instant::now();
         let c1 = store.count(q, false);
         fm_count_us.push(t.elapsed().as_secs_f64() * 1_000_000.0);
+
+        let t = Instant::now();
+        let _ = store.locate_raw_offsets(q, 10);
+        fm_raw_locate_us.push(t.elapsed().as_secs_f64() * 1_000_000.0);
 
         let t = Instant::now();
         let _ = store.locate(q, false, 10, 40);
@@ -902,6 +970,7 @@ fn run_benchmark(
     }
 
     fm_count_us.sort_by(f64::total_cmp);
+    fm_raw_locate_us.sort_by(f64::total_cmp);
     fm_locate_us.sort_by(f64::total_cmp);
     page_search_us.sort_by(f64::total_cmp);
     linear_scan_us.sort_by(f64::total_cmp);
@@ -944,6 +1013,8 @@ fn run_benchmark(
         "latency_us": {
             "fm_count_p50": count_p50,
             "fm_count_p95": percentile(&fm_count_us, 0.95),
+            "fm_raw_locate10_p50": percentile(&fm_raw_locate_us, 0.50),
+            "fm_raw_locate10_p95": percentile(&fm_raw_locate_us, 0.95),
             "fm_locate10_p50": percentile(&fm_locate_us, 0.50),
             "fm_locate10_p95": percentile(&fm_locate_us, 0.95),
             "page_search_p50": percentile(&page_search_us, 0.50),
@@ -1012,7 +1083,12 @@ fn run_benchmark(
         println!("  FM-Index count()      : p50 {:>8.1} µs | p95 {:>8.1} µs  ({:.1}× faster than linear scan)",
             count_p50, percentile(&fm_count_us, 0.95), speedup);
         println!(
-            "  FM-Index locate(10)   : p50 {:>8.1} µs | p95 {:>8.1} µs",
+            "  FM-Index raw loc(10)  : p50 {:>8.1} µs | p95 {:>8.1} µs  (SA offsets only)",
+            percentile(&fm_raw_locate_us, 0.50),
+            percentile(&fm_raw_locate_us, 0.95)
+        );
+        println!(
+            "  Store locate(10)      : p50 {:>8.1} µs | p95 {:>8.1} µs  (page + line + snippet)",
             percentile(&fm_locate_us, 0.50),
             percentile(&fm_locate_us, 0.95)
         );

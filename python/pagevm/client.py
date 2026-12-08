@@ -158,6 +158,12 @@ class PageVM:
     def eval(self, script: str) -> List[Dict[str, Any]]:
         return self._run_json(["eval", script])
 
+    def export(self, out_dir: Union[str, Path], *, verify: bool = True) -> Dict[str, Any]:
+        args = ["export", str(out_dir)]
+        if not verify:
+            args.append("--no-verify")
+        return self._run_json(args)
+
     def sleep(
         self,
         *,
