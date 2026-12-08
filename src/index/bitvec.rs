@@ -124,23 +124,42 @@ impl CompactBitVec {
         self.total_bits - self.total_ones
     }
 
-    /// Compute `(rank_before_blk, cur_word_tag, payload_index_for_blk)` via SWAR popcnt.
-    /// Zero payload memory loads when all preceding words in the superblock are uniform.
+    /// Compute `(rank_before_blk, cur_word_tag, payload_index_for_blk)` via bidirectional SWAR popcnt.
+    /// - For `blk <= 16` (or the final superblock), accumulates forward from `sb.rank_base`.
+    /// - For `blk > 16` on any full superblock, subtracts backward from `superblocks[sb_idx + 1].rank_base`.
+    ///
+    /// Cuts worst-case payload word pops in half (31 -> 15, avg 7.75) with zero extra memory.
     #[inline(always)]
-    fn prefix_before_word(&self, sb: SuperBlock, blk: usize) -> (u32, u64, usize) {
-        // `blk` is in `0..32`, so `blk * 2` is in `0..=62` (never shifts by >= 64).
-        let shift = (blk as u32) << 1;
-        let pre_tags = sb.tags & ((1u64 << shift) - 1);
-        let ones_words = (pre_tags & EVEN_BITS).count_ones();
-        let raw_words = (pre_tags & ODD_BITS).count_ones() as usize;
-
-        let mut r = sb.rank_base + (ones_words << 6);
-        let base = sb.payload_base as usize;
-        for j in 0..raw_words {
-            r += unsafe { *self.payload.get_unchecked(base + j) }.count_ones();
-        }
+    fn prefix_before_word(&self, sb_idx: usize, blk: usize) -> (u32, u64, usize) {
+        let sb = unsafe { *self.superblocks.get_unchecked(sb_idx) };
+        let shift = (blk as u32) << 1; // blk in 0..32 => shift in 0..=62
         let cur_tag = (sb.tags >> shift) & 3;
-        (r, cur_tag, base + raw_words)
+
+        if blk <= 16 || sb_idx + 1 >= self.superblocks.len() {
+            let pre_tags = sb.tags & ((1u64 << shift) - 1);
+            let ones_words = (pre_tags & EVEN_BITS).count_ones();
+            let raw_words = (pre_tags & ODD_BITS).count_ones() as usize;
+
+            let mut r = sb.rank_base + (ones_words << 6);
+            let base = sb.payload_base as usize;
+            for j in 0..raw_words {
+                r += unsafe { *self.payload.get_unchecked(base + j) }.count_ones();
+            }
+            (r, cur_tag, base + raw_words)
+        } else {
+            let next_sb = unsafe { *self.superblocks.get_unchecked(sb_idx + 1) };
+            let tail_tags = sb.tags & (u64::MAX << shift);
+            let tail_ones_words = (tail_tags & EVEN_BITS).count_ones();
+            let tail_raw_words = (tail_tags & ODD_BITS).count_ones() as usize;
+
+            let end_p = next_sb.payload_base as usize;
+            let cur_p = end_p - tail_raw_words;
+            let mut tail_ones = tail_ones_words << 6;
+            for j in cur_p..end_p {
+                tail_ones += unsafe { *self.payload.get_unchecked(j) }.count_ones();
+            }
+            (next_sb.rank_base - tail_ones, cur_tag, cur_p)
+        }
     }
 
     /// Number of `1` bits in `[0, pos)`.
@@ -160,8 +179,7 @@ impl CompactBitVec {
         let blk = ((pos >> 6) & 31) as usize;
         let rem = pos & 63;
 
-        let sb = unsafe { *self.superblocks.get_unchecked(sb_idx) };
-        let (mut r, cur_tag, p) = self.prefix_before_word(sb, blk);
+        let (mut r, cur_tag, p) = self.prefix_before_word(sb_idx, blk);
 
         if rem > 0 {
             match cur_tag {
@@ -201,8 +219,7 @@ impl CompactBitVec {
         let blk = ((pos >> 6) & 31) as usize;
         let rem = pos & 63;
 
-        let sb = unsafe { *self.superblocks.get_unchecked(sb_idx) };
-        let (r, cur_tag, p) = self.prefix_before_word(sb, blk);
+        let (r, cur_tag, p) = self.prefix_before_word(sb_idx, blk);
 
         match cur_tag {
             TAG_ZERO => (false, r),
@@ -263,6 +280,8 @@ impl CompactBitVec {
         let mut sb_buf = vec![0u8; num_sb * 16];
         r.read_exact(&mut sb_buf)?;
         let mut superblocks = Vec::with_capacity(num_sb);
+        let mut expected_payload = 0usize;
+        let mut prev_rank = 0u32;
         for chunk in sb_buf.chunks_exact(16) {
             let rank_base = u32::from_le_bytes(chunk[0..4].try_into().unwrap());
             let payload_base = u32::from_le_bytes(chunk[4..8].try_into().unwrap());
@@ -273,9 +292,16 @@ impl CompactBitVec {
                 ));
             }
             let raw_in_sb = (tags & ODD_BITS).count_ones() as usize;
-            if (payload_base as usize).saturating_add(raw_in_sb) > num_payload {
-                return Err(PageVmError::Format("corrupt bitvec payload bounds".into()));
+            if payload_base as usize != expected_payload
+                || expected_payload.saturating_add(raw_in_sb) > num_payload
+                || rank_base < prev_rank
+            {
+                return Err(PageVmError::Format(
+                    "corrupt bitvec superblock table".into(),
+                ));
             }
+            expected_payload += raw_in_sb;
+            prev_rank = rank_base;
             superblocks.push(SuperBlock {
                 rank_base,
                 payload_base,

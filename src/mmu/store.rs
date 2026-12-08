@@ -1194,8 +1194,9 @@ impl VmStore {
             };
 
             // Cap per-term hits so ultra-common tokens don't stall scoring.
-            // Single backward search per segment yields BOTH raw_cnt (for IDF) and sample offsets!
-            let per_term_cap = 600usize;
+            // Lower-weight sub-tokens (snake_case / CamelCase splits) use a tighter cap
+            // to keep compound identifier queries fast without sacrificing recall.
+            let per_term_cap = if *weight < 0.7 { 120usize } else { 500usize };
             type PageKey = (u64, u32, u32);
             type PageTf = (usize, usize, u32, Vec<u32>);
             let mut per_page_tf: HashMap<PageKey, PageTf> = HashMap::new();
@@ -1246,8 +1247,8 @@ impl VmStore {
                 let tf_score = (tf * (k1 + 1.0)) / (tf + k1 * norm);
 
                 let title_hit = if case_insensitive {
-                    page.title.to_ascii_lowercase().contains(&term_lower)
-                        || doc.path.to_ascii_lowercase().contains(&term_lower)
+                    contains_ascii_icase(&page.title, &term_lower)
+                        || contains_ascii_icase(&doc.path, &term_lower)
                 } else {
                     page.title.contains(term.as_str()) || doc.path.contains(term.as_str())
                 };
@@ -1276,34 +1277,43 @@ impl VmStore {
             }
         }
 
-        // Also include direct document path / filename hits so queries like `rate_limiter`
-        // surface the file even when the filename stem doesn't appear inside the file body.
-        for (seg_idx, seg) in self.segments.iter().enumerate() {
-            let sid = seg.meta.segment_id;
-            for (doc_idx, doc) in seg.meta.docs.iter().enumerate() {
-                if !self.is_live(sid, doc.doc_id) {
-                    continue;
-                }
-                let path_cmp = if case_insensitive {
-                    doc.path.to_ascii_lowercase()
+        // Also include direct document path / filename hits (zero heap allocation per doc!)
+        // so queries like `rate_limiter` surface the file even if absent from file body.
+        let path_needles: Vec<(&String, String, f64)> = terms
+            .iter()
+            .filter(|(t, _, _)| t.len() >= 3)
+            .map(|(t, _, w)| {
+                let n = if case_insensitive {
+                    t.to_ascii_lowercase()
                 } else {
-                    doc.path.clone()
+                    t.clone()
                 };
-                let mut matched_path_terms = Vec::new();
-                for (term, _, weight) in &terms {
-                    if term.len() < 3 {
+                (t, n, *w)
+            })
+            .collect();
+        if !path_needles.is_empty() {
+            for (seg_idx, seg) in self.segments.iter().enumerate() {
+                let sid = seg.meta.segment_id;
+                let has_tomb = self.segment_has_tombstones(sid);
+                for (doc_idx, doc) in seg.meta.docs.iter().enumerate() {
+                    if has_tomb && !self.is_live(sid, doc.doc_id) {
                         continue;
                     }
-                    let needle = if case_insensitive {
-                        term.to_ascii_lowercase()
-                    } else {
-                        term.clone()
-                    };
-                    if path_cmp.contains(&needle) {
-                        matched_path_terms.push((term.clone(), *weight));
+                    let mut hit_any = false;
+                    for (_, needle, _) in &path_needles {
+                        let matched = if case_insensitive {
+                            contains_ascii_icase(&doc.path, needle)
+                        } else {
+                            doc.path.contains(needle.as_str())
+                        };
+                        if matched {
+                            hit_any = true;
+                            break;
+                        }
                     }
-                }
-                if !matched_path_terms.is_empty() {
+                    if !hit_any {
+                        continue;
+                    }
                     let key = (sid, doc.doc_id, 0u32);
                     let acc = scores.entry(key).or_insert_with(|| Acc {
                         seg_idx,
@@ -1316,8 +1326,13 @@ impl VmStore {
                         first_match_len: 0,
                         sample_offsets: Vec::new(),
                     });
-                    for (t, w) in matched_path_terms {
-                        if acc.matched_terms.insert(t) {
+                    for (term, needle, w) in &path_needles {
+                        let matched = if case_insensitive {
+                            contains_ascii_icase(&doc.path, needle)
+                        } else {
+                            doc.path.contains(needle.as_str())
+                        };
+                        if matched && acc.matched_terms.insert((*term).clone()) {
                             acc.score += 2.2 * w;
                         }
                     }
@@ -1973,6 +1988,32 @@ pub fn extract_query_terms(query: &str) -> Vec<(String, bool, f64)> {
     }
     out.truncate(24);
     out
+}
+
+/// Zero-allocation ASCII case-insensitive substring test (`needle_lower` must be pre-lowercased).
+#[inline]
+fn contains_ascii_icase(haystack: &str, needle_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    let first = n[0];
+    let limit = h.len() - n.len();
+    for i in 0..=limit {
+        if h[i].to_ascii_lowercase() == first
+            && h[i + 1..i + n.len()]
+                .iter()
+                .zip(&n[1..])
+                .all(|(&hb, &nb)| hb.to_ascii_lowercase() == nb)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Split `CamelCase` / `PascalCase` / `HTTPServer` identifiers into component words.
