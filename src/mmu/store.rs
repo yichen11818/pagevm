@@ -1344,6 +1344,22 @@ impl VmStore {
         }
     }
 
+    /// Evenly stride-sampled segment-level FM-Index backward search used by `search_pages`
+    /// so ultra-common tokens yield diverse document coverage at tightly bounded latency.
+    #[inline]
+    fn seg_search_strided(
+        seg: &Segment,
+        pat: &[u8],
+        case_insensitive: bool,
+        fetch: usize,
+    ) -> (u32, Vec<u32>) {
+        if case_insensitive {
+            seg.fm.locate_case_insensitive_strided(pat, fetch)
+        } else {
+            seg.fm.locate_strided(pat, fetch)
+        }
+    }
+
     #[inline]
     fn segment_has_tombstones(&self, seg_id: u64) -> bool {
         !self.tombstone_set.is_empty() && self.tombstone_set.iter().any(|&(sid, _)| sid == seg_id)
@@ -1570,7 +1586,23 @@ impl VmStore {
         }
         let mut scores: HashMap<(u64, u32, u32), Acc> = HashMap::new();
 
-        for (term, is_phrase, weight) in &terms {
+        // Evaluate primary query terms (weight >= 0.7) first; only expand split sub-tokens
+        // (snake_case / CamelCase parts, weight < 0.7) when any primary term missed or fewer
+        // than `limit * 2` distinct pages were found. This eliminates noisy generic sub-token
+        // scans (`Get`, `Service`, `Model`) on exact compound identifier queries without losing recall.
+        let primary_terms: Vec<&(String, bool, f64)> =
+            terms.iter().filter(|(_, _, w)| *w >= 0.7).collect();
+        let sub_terms: Vec<&(String, bool, f64)> =
+            terms.iter().filter(|(_, _, w)| *w < 0.7).collect();
+        let primary_count = primary_terms.len();
+        let seg_count = self.segments.len();
+
+        let score_term = |term: &str,
+                          is_phrase: bool,
+                          weight: f64,
+                          per_term_cap: usize,
+                          scores: &mut HashMap<(u64, u32, u32), Acc>|
+         -> bool {
             let pat = term.as_bytes();
             let term_lower = if case_insensitive {
                 term.to_ascii_lowercase()
@@ -1578,10 +1610,6 @@ impl VmStore {
                 String::new()
             };
 
-            // Cap per-term hits so ultra-common tokens don't stall scoring.
-            // Lower-weight sub-tokens (snake_case / CamelCase splits) use a tighter cap
-            // to keep compound identifier queries fast without sacrificing recall.
-            let per_term_cap = if *weight < 0.7 { 120usize } else { 500usize };
             type PageKey = (u64, u32, u32);
             type PageTf = (usize, usize, u32, Vec<u32>);
             let mut per_page_tf: HashMap<PageKey, PageTf> = HashMap::new();
@@ -1589,8 +1617,14 @@ impl VmStore {
             let mut collected = 0usize;
 
             for (seg_idx, seg) in self.segments.iter().enumerate() {
-                let take = per_term_cap.saturating_sub(collected);
-                let (seg_cnt, offsets) = Self::seg_search(seg, pat, case_insensitive, take);
+                let remaining_quota = per_term_cap.saturating_sub(collected);
+                let remaining_segs = seg_count - seg_idx;
+                let take = if seg_count <= 1 || remaining_quota == 0 {
+                    remaining_quota
+                } else {
+                    remaining_quota.div_ceil(remaining_segs)
+                };
+                let (seg_cnt, offsets) = Self::seg_search_strided(seg, pat, case_insensitive, take);
                 raw_cnt = raw_cnt.saturating_add(seg_cnt);
                 for off in offsets {
                     if let Some((doc_idx, rel)) = seg.resolve_offset(off) {
@@ -1612,12 +1646,12 @@ impl VmStore {
                 }
             }
             if raw_cnt == 0 || per_page_tf.is_empty() {
-                continue;
+                return false;
             }
             // Inverse corpus frequency (BM25-inspired).
             let idf = ((num_pages + 1.0) / (raw_cnt as f64 + 1.0)).ln().max(0.25)
                 + (live_doc_count.ln().max(1.0) * 0.15);
-            let phrase_boost = if *is_phrase { 2.4 } else { 1.0 };
+            let phrase_boost = if is_phrase { 2.4 } else { 1.0 };
             let len_boost = (term.chars().count() as f64).sqrt().clamp(1.0, 2.8);
             let term_base = idf * phrase_boost * len_boost * weight;
 
@@ -1635,7 +1669,7 @@ impl VmStore {
                     contains_ascii_icase(&page.title, &term_lower)
                         || contains_ascii_icase(&doc.path, &term_lower)
                 } else {
-                    page.title.contains(term.as_str()) || doc.path.contains(term.as_str())
+                    page.title.contains(term) || doc.path.contains(term)
                 };
                 let title_bonus = if title_hit { 1.65 } else { 1.0 };
                 let delta = term_base * tf_score * title_bonus;
@@ -1652,13 +1686,36 @@ impl VmStore {
                     sample_offsets: Vec::new(),
                 });
                 acc.score += delta;
-                acc.matched_terms.insert(term.clone());
+                acc.matched_terms.insert(term.to_string());
                 acc.total_hits += rels.len() as u32;
                 for &r in rels.iter().take(3) {
                     if acc.sample_offsets.len() < 6 {
                         acc.sample_offsets.push(r);
                     }
                 }
+            }
+            true
+        };
+
+        let primary_cap = if primary_count <= 1 {
+            (limit * 8).clamp(32, 96)
+        } else {
+            (limit * 16).clamp(64, 180)
+        };
+        let mut any_primary_missed = false;
+        let mut evaluated_terms = 0usize;
+        for (term, is_phrase, weight) in &primary_terms {
+            evaluated_terms += 1;
+            if !score_term(term, *is_phrase, *weight, primary_cap, &mut scores) {
+                any_primary_missed = true;
+            }
+        }
+
+        if !sub_terms.is_empty() && (any_primary_missed || scores.len() < limit.saturating_mul(2)) {
+            let sub_cap = (limit * 6).clamp(24, 48);
+            for (term, is_phrase, weight) in &sub_terms {
+                evaluated_terms += 1;
+                score_term(term, *is_phrase, *weight, sub_cap, &mut scores);
             }
         }
 
@@ -1801,7 +1858,7 @@ impl VmStore {
             }
         }
 
-        let total_query_terms = terms.len().max(1) as f64;
+        let total_query_terms = evaluated_terms.max(1) as f64;
 
         let mut ranked: Vec<Acc> = scores.into_values().collect();
         for acc in &mut ranked {

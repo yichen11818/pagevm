@@ -310,14 +310,59 @@ impl FmIndex {
         out
     }
 
+    /// Return `(total_exact_count, offsets_up_to_limit)` evenly stride-sampled across `[lo, hi)`
+    /// when `total > limit`, giving diverse corpus coverage without suffix-context clustering.
+    pub fn locate_strided(&self, pattern: &[u8], limit: usize) -> (u32, Vec<u32>) {
+        let (lo, hi) = self.backward_search(pattern);
+        let total = hi - lo;
+        if total == 0 || limit == 0 {
+            return (total, Vec::new());
+        }
+        let take = (total as usize).min(limit);
+        let mut out = Vec::with_capacity(take);
+        if (total as usize) <= limit {
+            for row in lo..hi {
+                out.push(self.locate_row(row));
+            }
+        } else {
+            let step = ((total as u64) / (take as u64)).max(1);
+            let mut row = lo as u64;
+            let hi_u64 = hi as u64;
+            while row < hi_u64 && out.len() < take {
+                out.push(self.locate_row(row as u32));
+                row += step;
+            }
+        }
+        out.sort_unstable();
+        (total, out)
+    }
+
     /// Case-insensitive backward search (ASCII letters fold; UTF-8/CJK bytes match exactly).
     /// Returns `(total_exact_count_or_estimate, offsets_up_to_limit)`.
     pub fn locate_case_insensitive(&self, pattern: &[u8], limit: usize) -> (u32, Vec<u32>) {
+        self.locate_case_insensitive_impl(pattern, limit, false)
+    }
+
+    /// Case-insensitive backward search that stride-samples evenly across all matching
+    /// suffix-array variant ranges when `total > limit`.
+    pub fn locate_case_insensitive_strided(&self, pattern: &[u8], limit: usize) -> (u32, Vec<u32>) {
+        self.locate_case_insensitive_impl(pattern, limit, true)
+    }
+
+    fn locate_case_insensitive_impl(
+        &self,
+        pattern: &[u8],
+        limit: usize,
+        strided: bool,
+    ) -> (u32, Vec<u32>) {
         if pattern.is_empty() || self.total_len <= 1 {
             return (0, Vec::new());
         }
         // If no ASCII letters exist, delegate straight to exact backward search.
         if !pattern.iter().any(|b| b.is_ascii_alphabetic()) {
+            if strided {
+                return self.locate_strided(pattern, limit);
+            }
             let (lo, hi) = self.backward_search(pattern);
             let count = hi - lo;
             let take = (count as usize).min(limit);
@@ -371,11 +416,12 @@ impl FmIndex {
         }
 
         if truncated {
-            // Fall back to searching a shorter suffix anchor (last 8 bytes or full lowercase)
+            // Fall back to searching a shorter suffix anchor (last 6 bytes)
             // and filtering candidates via lossless extract_range.
             let anchor_len = pattern.len().min(6);
             let anchor_start = pattern.len() - anchor_len;
-            let (_, anchor_hits) = self.locate_case_insensitive(&pattern[anchor_start..], 4096);
+            let (_, anchor_hits) =
+                self.locate_case_insensitive_impl(&pattern[anchor_start..], 4096, strided);
             let pat_lower: Vec<u8> = pattern.iter().map(|b| b.to_ascii_lowercase()).collect();
             let mut matched = Vec::new();
             for hit in anchor_hits {
@@ -403,13 +449,36 @@ impl FmIndex {
         }
 
         let total: u32 = ranges.iter().map(|&(lo, hi)| hi - lo).sum();
-        let mut out = Vec::with_capacity((total as usize).min(limit));
-        'outer: for &(lo, hi) in &ranges {
-            for row in lo..hi {
-                if out.len() >= limit {
-                    break 'outer;
+        if total == 0 || limit == 0 {
+            return (total, Vec::new());
+        }
+        let take = (total as usize).min(limit);
+        let mut out = Vec::with_capacity(take);
+        if strided && (total as usize) > limit {
+            let step = ((total as u64) / (take as u64)).max(1);
+            let mut cursor = 0u64;
+            let mut next_pick = 0u64;
+            'outer: for &(lo, hi) in &ranges {
+                let len = (hi - lo) as u64;
+                let end = cursor + len;
+                while next_pick < end {
+                    if out.len() >= take {
+                        break 'outer;
+                    }
+                    let offset_in_range = (next_pick - cursor) as u32;
+                    out.push(self.locate_row(lo + offset_in_range));
+                    next_pick += step;
                 }
-                out.push(self.locate_row(row));
+                cursor = end;
+            }
+        } else {
+            'outer: for &(lo, hi) in &ranges {
+                for row in lo..hi {
+                    if out.len() >= limit {
+                        break 'outer;
+                    }
+                    out.push(self.locate_row(row));
+                }
             }
         }
         out.sort_unstable();

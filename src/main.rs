@@ -1032,8 +1032,12 @@ fn run_benchmark(
         "fm_only_ratio": stats.fm_only_ratio,
         "est_vector_rag_bytes": est_vector_rag_bytes,
         "est_savings_vs_vector_rag_x": if stats.total_pvm_bytes > 0 { est_vector_rag_bytes as f64 / stats.total_pvm_bytes as f64 } else { 0.0 },
+        "segments": stats.segment_count,
+        "max_segment_mb": max_segment_mb,
+        "no_dupes": no_dupes,
         "build_ms": rep.elapsed_ms,
         "build_throughput_mib_s": throughput_mb_s,
+        "build_phases_ms": rep.timings,
         "cold_load_ms": reload_ms,
         "lossless_verified_docs": lossless_ok,
         "lossless_failed_docs": lossless_fail,
@@ -1068,8 +1072,26 @@ fn run_benchmark(
             fmt_bytes(stats.live_raw_bytes)
         );
         println!(
-            "  Build time        : {:.1} ms ({:.2} MiB/s, 0 LLM calls, 0 embeddings)",
-            rep.elapsed_ms, throughput_mb_s
+            "  Build time        : {:.1} ms ({:.2} MiB/s, {} seg, 0 LLM calls, 0 embeddings)",
+            rep.elapsed_ms, throughput_mb_s, stats.segment_count
+        );
+        let t = &rep.timings;
+        let phase_note = if stats.segment_count > 1 {
+            "critical-path max; shards/parse/lcp overlapped"
+        } else {
+            "parse & lcp overlapped"
+        };
+        println!(
+            "    └─ phases (ms)  : walk {:.1} | read+sha {:.1} | sa-is {:.1} | bwt {:.1} | wt {:.1} | lcp {:.1} | parse {:.1} | write {:.1}  ({})",
+            t.walk_ms,
+            t.read_hash_ms,
+            t.sais_ms,
+            t.bwt_ms,
+            t.wavelet_ms,
+            t.lcp_dupes_ms,
+            t.parse_ms,
+            t.write_ms,
+            phase_note
         );
         println!("  Cold load + CRC32 : {:.1} ms", reload_ms);
         println!(

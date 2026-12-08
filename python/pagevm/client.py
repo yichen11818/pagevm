@@ -74,6 +74,8 @@ class PageVM:
         sa_rate: int = 32,
         isa_rate: int = 64,
         max_file_mb: int = 32,
+        max_segment_mb: int = 0,
+        no_dupes: bool = False,
         prune: bool = False,
         no_ignore: bool = False,
     ) -> Dict[str, Any]:
@@ -87,6 +89,10 @@ class PageVM:
             "--max-file-mb",
             str(max_file_mb),
         ]
+        if max_segment_mb > 0:
+            args.extend(["--max-segment-mb", str(max_segment_mb)])
+        if no_dupes:
+            args.append("--no-dupes")
         if prune:
             args.append("--prune")
         if no_ignore:

@@ -242,10 +242,22 @@ fn test_fm_index_multidoc_utf8_cjk_binary_and_lossless_extract() {
     assert_eq!(fm.count("中文检索测试 🚀".as_bytes()), 3);
     assert_eq!(fm.count(&[0x00, 0x01, 0x02, 0xFF]), 1);
 
-    // Case-insensitive search
+    // Case-insensitive search (contiguous + strided across multiple case variants)
     let (ci_cnt, ci_hits) = fm.locate_case_insensitive(b"pagevm", 50);
     assert_eq!(ci_cnt, 4 + 3 * 2); // 4 in doc1 + 2 per repeat (Pagevm, PAGEVM) in doc2
     assert_eq!(ci_hits.len(), 10);
+
+    let (strided_cnt, strided_hits) = fm.locate_case_insensitive_strided(b"pagevm", 5);
+    assert_eq!(strided_cnt, 10);
+    assert_eq!(strided_hits.len(), 5);
+    assert!(strided_hits.iter().any(|&o| o < starts[1]));
+    assert!(strided_hits.iter().any(|&o| o >= starts[1]));
+    assert!(strided_hits.windows(2).all(|w| w[0] < w[1]));
+
+    let (exact_s_cnt, exact_s_hits) = fm.locate_strided(b"ErrorCode::E_TIMEOUT_404", 2);
+    assert_eq!(exact_s_cnt, 4);
+    assert_eq!(exact_s_hits.len(), 2);
+    assert!(exact_s_hits[0] < exact_s_hits[1]);
 
     // Binary serialization roundtrip
     let mut blob = Vec::new();
