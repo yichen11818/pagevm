@@ -3,223 +3,391 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>PageVM — Virtual Memory Inspector</title>
+<title>pagevm</title>
 <style>
   :root {
-    --bg: #0b0e14;
-    --panel: #111620;
-    --panel-2: #161c29;
-    --border: #232c3d;
-    --text: #e6edf3;
-    --muted: #8b98ad;
-    --accent: #38bdf8;
-    --green: #34d399;
-    --amber: #fbbf24;
-    --red: #f87171;
-    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+    --bg: #0a0a0a;
+    --s1: #101010;
+    --s2: #161616;
+    --s3: #1c1c1c;
+    --bd: #242424;
+    --bd2: #363636;
+    --fg: #e5e5e5;
+    --fg2: #a8a8a8;
+    --dim: #787878;
+    --ok: #22c55e;
+    --warn: #eab308;
+    --err: #ef4444;
+    --mono: ui-monospace, "Cascadia Mono", SFMono-Regular, Menlo, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
   }
   * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
   body {
-    margin: 0; background: var(--bg); color: var(--text); font-family: var(--sans);
-    font-size: 14px; line-height: 1.5; height: 100vh; display: flex; flex-direction: column;
+    background: var(--bg); color: var(--fg); font-family: var(--sans);
+    font-size: 13px; line-height: 1.45; display: flex; flex-direction: column;
+    font-variant-numeric: tabular-nums;
+    -webkit-font-smoothing: antialiased;
   }
+
+  ::-webkit-scrollbar { width: 6px; height: 6px; }
+  ::-webkit-scrollbar-track { background: var(--bg); }
+  ::-webkit-scrollbar-thumb { background: #262626; }
+  ::-webkit-scrollbar-thumb:hover { background: #3a3a3a; }
+
   header {
     display: flex; align-items: center; justify-content: space-between;
-    padding: 12px 20px; border-bottom: 1px solid var(--border); background: var(--panel);
+    height: 38px; padding: 0 14px; background: var(--s1);
+    border-bottom: 1px solid var(--bd); flex-shrink: 0;
   }
-  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; letter-spacing: -0.02em; font-size: 16px; }
-  .brand-badge {
-    font-family: var(--mono); font-size: 11px; padding: 2px 7px; border-radius: 4px;
-    background: rgba(56, 189, 248, 0.14); color: var(--accent); border: 1px solid rgba(56, 189, 248, 0.3);
+  .brand {
+    display: flex; align-items: baseline; gap: 8px;
+    font-family: var(--mono); font-size: 13px; font-weight: 600; letter-spacing: -0.01em;
   }
-  .subtitle { color: var(--muted); font-size: 12px; font-weight: 400; }
-  .stats-strip {
-    display: grid; grid-template-columns: repeat(6, minmax(120px, 1fr)); gap: 10px;
-    padding: 10px 20px; border-bottom: 1px solid var(--border); background: #0e131c;
+  .brand-sub { color: var(--dim); font-weight: 400; font-size: 11px; }
+  .hdr-right { display: flex; align-items: center; gap: 6px; }
+  .status-msg {
+    font-family: var(--mono); font-size: 11px; color: var(--fg2);
+    margin-right: 6px; white-space: nowrap;
   }
-  .stat-card { background: var(--panel); border: 1px solid var(--border); border-radius: 6px; padding: 8px 12px; }
-  .stat-label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
-  .stat-val { font-family: var(--mono); font-size: 16px; font-weight: 600; margin-top: 2px; }
-  .stat-sub { font-family: var(--mono); font-size: 11px; color: var(--muted); }
-  .green { color: var(--green); } .cyan { color: var(--accent); } .amber { color: var(--amber); } .red { color: var(--red); }
-  .main { display: grid; grid-template-columns: 1.35fr 0.95fr; flex: 1; min-height: 0; }
-  .pane { display: flex; flex-direction: column; min-height: 0; border-right: 1px solid var(--border); }
+
+  .telemetry {
+    display: grid; grid-template-columns: repeat(6, minmax(0, 1fr));
+    background: var(--bg); border-bottom: 1px solid var(--bd); flex-shrink: 0;
+  }
+  .metric {
+    padding: 7px 14px; border-right: 1px solid var(--bd); min-width: 0;
+    display: flex; flex-direction: column; gap: 2px;
+  }
+  .metric:last-child { border-right: none; }
+  .m-top { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; }
+  .m-k {
+    font-family: var(--mono); font-size: 10px; color: var(--dim);
+    text-transform: uppercase; letter-spacing: 0.06em;
+  }
+  .m-sub {
+    font-family: var(--mono); font-size: 11px; color: var(--dim);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .m-v {
+    font-family: var(--mono); font-size: 14px; font-weight: 600; color: var(--fg);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .meter {
+    display: flex; height: 2px; background: var(--s3); margin-top: 3px; overflow: hidden;
+  }
+  .meter-fill { height: 100%; background: var(--fg2); transition: width 0.15s linear; }
+
+  .ok { color: var(--ok); }
+  .warn { color: var(--warn); }
+  .err { color: var(--err); }
+  .dim { color: var(--dim); }
+  .mono { font-family: var(--mono); }
+
+  .main { display: grid; grid-template-columns: 1.45fr 0.85fr; flex: 1; min-height: 0; }
+  .pane { display: flex; flex-direction: column; min-height: 0; border-right: 1px solid var(--bd); }
   .pane:last-child { border-right: none; }
-  .tabs {
-    display: flex; gap: 4px; padding: 8px 14px; border-bottom: 1px solid var(--border);
-    background: var(--panel); align-items: center;
+
+  .bar {
+    display: flex; align-items: center; justify-content: space-between;
+    height: 34px; padding: 0 14px; background: var(--s1);
+    border-bottom: 1px solid var(--bd); flex-shrink: 0;
   }
+  .tabs { display: flex; align-items: stretch; height: 100%; gap: 2px; }
   .tab {
-    padding: 6px 12px; border-radius: 5px; cursor: pointer; font-size: 12px; font-weight: 500;
-    color: var(--muted); border: 1px solid transparent; background: transparent;
+    background: transparent; border: none; border-bottom: 2px solid transparent;
+    border-radius: 0; color: var(--dim); padding: 0 10px; height: 100%;
+    font-family: var(--mono); font-size: 11px; font-weight: 500;
+    cursor: pointer; display: flex; align-items: center;
   }
-  .tab:hover { color: var(--text); background: var(--panel-2); }
-  .tab.active { color: var(--accent); background: rgba(56, 189, 248, 0.1); border-color: rgba(56, 189, 248, 0.3); }
-  .body { padding: 14px 18px; overflow-y: auto; flex: 1; }
-  .search-bar { display: flex; gap: 8px; margin-bottom: 12px; }
+  .tab:hover { color: var(--fg2); }
+  .tab.active { color: var(--fg); border-bottom-color: var(--fg); }
+  .bar-title {
+    font-family: var(--mono); font-size: 11px; font-weight: 600;
+    color: var(--fg2); text-transform: uppercase; letter-spacing: 0.05em;
+  }
+
+  .body { overflow-y: auto; flex: 1; min-height: 0; }
+  .pad { padding: 12px 14px; }
+
+  .toolbar {
+    display: flex; gap: 6px; padding: 10px 14px;
+    border-bottom: 1px solid var(--bd); background: var(--bg);
+    position: sticky; top: 0; z-index: 2;
+  }
   input[type="text"], textarea, select {
-    background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
-    border-radius: 6px; padding: 8px 11px; font-family: var(--mono); font-size: 13px; outline: none;
+    background: var(--s2); color: var(--fg); border: 1px solid var(--bd);
+    border-radius: 2px; padding: 5px 9px; font-family: var(--mono);
+    font-size: 12px; outline: none; line-height: 1.4;
   }
-  input[type="text"]:focus, textarea:focus { border-color: var(--accent); }
-  input[type="text"] { flex: 1; }
+  input[type="text"]::placeholder, textarea::placeholder { color: var(--dim); }
+  input[type="text"]:focus, textarea:focus, select:focus { border-color: var(--bd2); background: var(--s3); }
+  input[type="text"] { flex: 1; min-width: 0; }
+  select { padding-right: 6px; cursor: pointer; }
+  textarea { width: 100%; resize: vertical; }
+
   button {
-    background: var(--accent); color: #05131f; border: none; border-radius: 6px;
-    padding: 7px 13px; font-weight: 600; font-size: 12px; cursor: pointer;
+    font-family: var(--mono); font-size: 11px; font-weight: 500;
+    border-radius: 2px; padding: 5px 10px; cursor: pointer;
+    border: 1px solid var(--bd2); background: var(--fg); color: var(--bg);
+    white-space: nowrap; flex-shrink: 0; line-height: 1.25;
   }
+  button:hover { opacity: 0.88; }
   button.ghost {
-    background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
+    background: transparent; color: var(--fg2); border: 1px solid var(--bd);
   }
-  button.ghost:hover { border-color: var(--accent); color: var(--accent); }
-  button.danger { background: rgba(248, 113, 113, 0.15); color: var(--red); border: 1px solid rgba(248, 113, 113, 0.35); }
+  button.ghost:hover { color: var(--fg); border-color: var(--bd2); background: var(--s2); opacity: 1; }
+  button.link {
+    background: transparent; color: var(--fg2); border: none; padding: 2px 5px;
+  }
+  button.link:hover { color: var(--fg); background: var(--s3); opacity: 1; }
+  button.link.rm:hover { color: var(--err); }
   button.sm { padding: 3px 8px; font-size: 11px; }
-  .card {
-    background: var(--panel); border: 1px solid var(--border); border-radius: 7px;
-    padding: 11px 13px; margin-bottom: 9px;
+
+  .meta-strip {
+    font-family: var(--mono); font-size: 11px; color: var(--dim);
+    padding: 6px 14px; border-bottom: 1px solid var(--bd);
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    min-height: 28px;
   }
-  .card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-  .addr { font-family: var(--mono); font-size: 12px; color: var(--accent); }
-  .pill {
-    font-family: var(--mono); font-size: 10px; padding: 2px 6px; border-radius: 99px;
-    border: 1px solid var(--border); color: var(--muted); background: var(--panel-2);
+
+  .row {
+    padding: 10px 14px; border-bottom: 1px solid var(--bd);
   }
-  .pill.ok { color: var(--green); border-color: rgba(52, 211, 153, 0.4); background: rgba(52, 211, 153, 0.1); }
-  .pill.bad { color: var(--red); border-color: rgba(248, 113, 113, 0.4); background: rgba(248, 113, 113, 0.1); }
-  .pill.warn { color: var(--amber); border-color: rgba(251, 191, 36, 0.4); background: rgba(251, 191, 36, 0.1); }
+  .row:hover { background: #0e0e0e; }
+  .row-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  }
+  .row-meta {
+    display: flex; align-items: baseline; gap: 8px; min-width: 0; overflow: hidden;
+    font-family: var(--mono); font-size: 11px; color: var(--dim);
+  }
+  .addr {
+    font-family: var(--mono); font-size: 12px; color: var(--fg); font-weight: 500;
+    cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .addr:hover { text-decoration: underline; text-underline-offset: 2px; }
+  .kv { white-space: nowrap; flex-shrink: 0; }
+  .actions { display: flex; align-items: center; gap: 2px; flex-shrink: 0; }
+
+  .row-title {
+    font-size: 12px; color: var(--fg2); margin-top: 2px;
+    display: flex; align-items: baseline; gap: 8px;
+  }
   .snippet {
-    font-family: var(--mono); font-size: 12px; color: #c4cfde; background: #0c1018;
-    border: 1px solid #1d2534; border-radius: 5px; padding: 7px 9px; margin-top: 7px;
-    white-space: pre-wrap; word-break: break-word; max-height: 180px; overflow: auto;
+    font-family: var(--mono); font-size: 11.5px; line-height: 1.5; color: #b5b5b5;
+    background: var(--s1); border-left: 2px solid var(--bd2);
+    padding: 5px 10px; margin-top: 6px;
+    white-space: pre-wrap; word-break: break-word; max-height: 150px; overflow: auto;
   }
-  .bar-track { height: 7px; background: var(--panel-2); border-radius: 99px; overflow: hidden; margin-top: 6px; border: 1px solid var(--border); }
-  .bar-fill { height: 100%; background: linear-gradient(90deg, var(--green), var(--accent)); transition: width 0.2s; }
+  mark {
+    background: rgba(234, 179, 8, 0.22); color: #fde047;
+    padding: 0 1px; border-radius: 1px;
+  }
+
+  .sec {
+    padding: 6px 14px; background: var(--s1); border-bottom: 1px solid var(--bd);
+    font-family: var(--mono); font-size: 10px; font-weight: 600;
+    color: var(--dim); text-transform: uppercase; letter-spacing: 0.06em;
+    display: flex; align-items: center; justify-content: space-between;
+  }
+  .sec-cnt { color: var(--fg2); font-weight: 500; }
+
+  .empty {
+    font-family: var(--mono); font-size: 11px; color: #4a4a4a;
+    padding: 8px 14px; border-bottom: 1px solid var(--bd);
+  }
+
+  .srow {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 7px 14px; border-bottom: 1px solid var(--bd); font-size: 12px;
+  }
+  .srow:hover { background: #0e0e0e; }
+  .srow-left { min-width: 0; flex: 1; }
+  .srow-line {
+    display: flex; align-items: baseline; gap: 8px; min-width: 0;
+  }
+  .srow-sub {
+    font-family: var(--mono); font-size: 11px; color: var(--dim);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 1px;
+  }
+
+  .tag {
+    font-family: var(--mono); font-size: 10px; font-weight: 600;
+    padding: 1px 5px; border-radius: 2px; border: 1px solid var(--bd2);
+    color: var(--fg2); white-space: nowrap; flex-shrink: 0;
+  }
+  .tag.ok { color: var(--ok); border-color: rgba(34, 197, 94, 0.4); }
+  .tag.err { color: var(--err); border-color: rgba(239, 68, 68, 0.4); }
+  .tag.warn { color: var(--warn); border-color: rgba(234, 179, 8, 0.4); }
+
+  .verify-box {
+    padding: 10px 14px; border-bottom: 1px solid var(--bd);
+  }
+  .verify-out {
+    font-family: var(--mono); font-size: 11px; color: var(--fg2);
+    margin-top: 6px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  }
+
+  .doc-head {
+    padding: 6px 14px; background: var(--s1); border-bottom: 1px solid var(--bd);
+    display: flex; align-items: baseline; gap: 8px; font-family: var(--mono); font-size: 11.5px;
+  }
   .tree-row {
-    display: flex; align-items: center; justify-content: space-between; gap: 6px;
-    padding: 4px 6px; border-radius: 4px; font-size: 12px;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 3px 14px; border-bottom: 1px solid #161616; font-size: 12px;
   }
-  .tree-row:hover { background: var(--panel-2); }
-  .meta-line { font-size: 11px; color: var(--muted); font-family: var(--mono); margin-bottom: 8px; }
+  .tree-row:hover { background: var(--s2); }
+  .tree-left {
+    display: flex; align-items: baseline; gap: 7px; min-width: 0;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+
   pre.code {
-    font-family: var(--mono); font-size: 12px; background: #090c12; border: 1px solid var(--border);
-    padding: 10px; border-radius: 6px; overflow: auto; max-height: 360px; white-space: pre-wrap;
+    margin: 0; font-family: var(--mono); font-size: 12px; line-height: 1.55;
+    color: #d4d4d4; background: var(--bg); padding: 12px 14px;
+    overflow: auto; white-space: pre-wrap; word-break: break-word;
   }
   .hidden { display: none !important; }
-  .ratio-bar { display: flex; height: 6px; border-radius: 99px; overflow: hidden; margin-top: 5px; background: #1e2736; border: 1px solid var(--border); }
-  mark { background: rgba(251, 191, 36, 0.28); color: #fef08a; border-radius: 2px; padding: 0 2px; }
-  .section-title { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin: 14px 0 6px; font-weight: 600; }
+
   @media (max-width: 980px) {
     .main { grid-template-columns: 1fr; }
-    .stats-strip { grid-template-columns: repeat(2, 1fr); }
+    .telemetry { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .metric { border-bottom: 1px solid var(--bd); }
   }
 </style>
 </head>
 <body>
 <header>
   <div class="brand">
-    <span>PageVM</span>
-    <span class="brand-badge">FM-INDEX + MEMR³</span>
-    <span class="subtitle">Zero-Chunk · Zero-Vector Virtual Memory for LLMs</span>
+    <span>pagevm</span>
+    <span class="brand-sub" id="hdr-store">inspector</span>
   </div>
-  <div style="display:flex;gap:8px;align-items:center;">
-    <button class="ghost sm" onclick="triggerSleep()">Sleep Compact</button>
-    <button class="ghost sm" onclick="refreshAll()">Refresh</button>
+  <div class="hdr-right">
+    <span class="status-msg" id="status-msg"></span>
+    <button class="ghost sm" onclick="triggerSleep()">compact</button>
+    <button class="ghost sm" onclick="refreshAll()">reload</button>
   </div>
 </header>
 
-<section class="stats-strip" id="stats-strip">
-  <div class="stat-card"><div class="stat-label">Raw Corpus</div><div class="stat-val" id="st-raw">—</div><div class="stat-sub" id="st-docs">—</div></div>
-  <div class="stat-card"><div class="stat-label">.pvm Self-Index</div><div class="stat-val cyan" id="st-pvm">—</div><div class="stat-sub" id="st-ratio">—</div><div class="ratio-bar" id="st-ratio-bar" title="Wavelet (green) · SA+ISA (cyan) · PageTable (amber)"></div></div>
-  <div class="stat-card"><div class="stat-label">FM-Index Core</div><div class="stat-val green" id="st-fm">—</div><div class="stat-sub" id="st-fm-bd">—</div></div>
-  <div class="stat-card"><div class="stat-label">Structural Pages</div><div class="stat-val" id="st-pages">—</div><div class="stat-sub" id="st-tokens">—</div></div>
-  <div class="stat-card"><div class="stat-label">LSM Segments</div><div class="stat-val" id="st-segs">—</div><div class="stat-sub" id="st-tomb">—</div></div>
-  <div class="stat-card"><div class="stat-label">Working RAM</div><div class="stat-val amber" id="st-ram">—</div><div class="bar-track"><div class="bar-fill" id="st-ram-bar" style="width:0%"></div></div></div>
+<section class="telemetry">
+  <div class="metric">
+    <div class="m-top"><span class="m-k">raw</span><span class="m-sub" id="st-docs">—</span></div>
+    <div class="m-v" id="st-raw">—</div>
+  </div>
+  <div class="metric">
+    <div class="m-top"><span class="m-k">pvm</span><span class="m-sub ok" id="st-ratio">—</span></div>
+    <div class="m-v" id="st-pvm">—</div>
+    <div class="meter" id="st-ratio-bar" title="wavelet / sa+isa / page table"></div>
+  </div>
+  <div class="metric">
+    <div class="m-top"><span class="m-k">fm-index</span><span class="m-sub" id="st-fm-rate">—</span></div>
+    <div class="m-v" id="st-fm">—</div>
+    <div class="m-sub" id="st-fm-bd"></div>
+  </div>
+  <div class="metric">
+    <div class="m-top"><span class="m-k">pages</span><span class="m-sub" id="st-tokens">—</span></div>
+    <div class="m-v" id="st-pages">—</div>
+  </div>
+  <div class="metric">
+    <div class="m-top"><span class="m-k">segments</span><span class="m-sub" id="st-tomb">—</span></div>
+    <div class="m-v" id="st-segs">—</div>
+  </div>
+  <div class="metric">
+    <div class="m-top"><span class="m-k">ram</span><span class="m-sub" id="st-ram-pct">0%</span></div>
+    <div class="m-v" id="st-ram">—</div>
+    <div class="meter"><div class="meter-fill" id="st-ram-bar" style="width:0%"></div></div>
+  </div>
 </section>
 
 <div class="main">
-  <!-- LEFT PANE -->
   <div class="pane">
-    <div class="tabs">
-      <button class="tab active" onclick="switchTab('search', this)">Search</button>
-      <button class="tab" onclick="switchTab('tree', this)">Page Table</button>
-      <button class="tab" onclick="switchTab('rlm', this)">RLM Console</button>
-      <button class="tab" onclick="switchTab('dupes', this)">Dupes &amp; Sleep</button>
-      <button class="tab" onclick="switchTab('viewer', this)">Page Viewer</button>
+    <div class="bar">
+      <div class="tabs">
+        <button class="tab active" onclick="switchTab('search', this)">search</button>
+        <button class="tab" onclick="switchTab('tree', this)">tree</button>
+        <button class="tab" onclick="switchTab('rlm', this)">eval</button>
+        <button class="tab" onclick="switchTab('dupes', this)">dupes</button>
+        <button class="tab" onclick="switchTab('viewer', this)">view</button>
+      </div>
+      <span class="mono dim" style="font-size:10px;">/ focus</span>
     </div>
 
     <div class="body" id="tab-search">
-      <div class="search-bar">
+      <div class="toolbar">
         <select id="search-mode">
-          <option value="pages">Structural Pages</option>
-          <option value="exact">FM-Index Exact</option>
-          <option value="regex">Regex (Anchored)</option>
-          <option value="next">Infini-gram Next</option>
+          <option value="pages">pages</option>
+          <option value="exact">exact</option>
+          <option value="regex">regex</option>
+          <option value="next">next</option>
         </select>
-        <input id="search-input" type="text" placeholder="Search exact symbol, CJK phrase, &quot;quoted text&quot;, or query..." onkeydown="if(event.key==='Enter') runSearch()" />
-        <button onclick="runSearch()">Search</button>
+        <input id="search-input" type="text" placeholder="query" onkeydown="if(event.key==='Enter') runSearch()" />
+        <button onclick="runSearch()">run</button>
       </div>
-      <div class="meta-line" id="search-meta">Enter a query — 0 embeddings, O(|pattern|) backward search directly over compressed BWT.</div>
+      <div class="meta-strip" id="search-meta"><span>—</span></div>
       <div id="search-results"></div>
     </div>
 
     <div class="body hidden" id="tab-tree">
-      <div class="search-bar">
-        <input id="tree-filter" type="text" placeholder="Filter by document path..." oninput="loadTree()" />
+      <div class="toolbar">
+        <input id="tree-filter" type="text" placeholder="filter path" oninput="loadTree()" />
       </div>
       <div id="tree-container"></div>
     </div>
 
     <div class="body hidden" id="tab-rlm">
-      <div class="meta-line">Programmable RLM inspection console (`stat`, `count`, `locate`, `search`, `regex`, `tree`, `read`, `lines`, `peek`, `links`, `verify`, `next`, `dupes`).</div>
-      <textarea id="rlm-script" rows="5" style="width:100%;margin-bottom:8px;">stat()
+      <div class="pad" style="border-bottom:1px solid var(--bd);">
+        <textarea id="rlm-script" rows="5" onkeydown="if((event.ctrlKey||event.metaKey)&&event.key==='Enter') runRlm()">stat()
 tree("", 1)
 dupes(5)</textarea>
-      <button onclick="runRlm()">Execute Script</button>
-      <div id="rlm-output" style="margin-top:12px;"></div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:8px;">
+          <span class="mono dim" style="font-size:10.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">stat count locate search regex tree read lines peek links verify next dupes</span>
+          <button onclick="runRlm()">run</button>
+        </div>
+      </div>
+      <div id="rlm-output"></div>
     </div>
 
     <div class="body hidden" id="tab-dupes">
-      <div class="section-title">Version Overrides &amp; Conflict Notices</div>
+      <div class="sec"><span>conflicts</span><span class="sec-cnt" id="conf-count">0</span></div>
       <div id="conflicts-list"></div>
-      <div class="section-title">Exact Repeated Blocks (Discovered via BWT / LCP — Zero Embeddings)</div>
+      <div class="sec"><span>lcp repeated blocks</span><span class="sec-cnt" id="dupe-count">0</span></div>
       <div id="dupes-list"></div>
     </div>
 
     <div class="body hidden" id="tab-viewer">
-      <div class="meta-line" id="viewer-meta">Select any page to reconstruct exact raw bytes directly from the compressed FM-Index.</div>
+      <div class="meta-strip" id="viewer-meta"><span>—</span></div>
       <pre class="code" id="viewer-content"></pre>
     </div>
   </div>
 
-  <!-- RIGHT PANE: MemR3 Working Memory -->
   <div class="pane">
-    <div class="tabs" style="justify-content:space-between;">
-      <span style="font-size:12px;font-weight:600;color:var(--text);">Working Memory (MemR³ RAM &amp; Quote Verifier)</span>
-      <button class="danger sm" onclick="resetVm()">Reset RAM</button>
+    <div class="bar">
+      <span class="bar-title">working memory</span>
+      <button class="link rm" onclick="resetVm()">reset</button>
     </div>
     <div class="body">
-      <div class="card">
-        <div style="font-size:12px;font-weight:600;margin-bottom:6px;">Verbatim Quote Verifier (FM-Index Proof)</div>
+      <div class="verify-box">
         <div style="display:flex;gap:6px;">
-          <input id="verify-input" type="text" placeholder="Paste any claim quote to check exact corpus presence..." onkeydown="if(event.key==='Enter') verifyQuote()" />
-          <button class="sm" onclick="verifyQuote()">Verify</button>
+          <input id="verify-input" type="text" placeholder="verify exact quote" onkeydown="if(event.key==='Enter') verifyQuote()" />
+          <button class="ghost sm" onclick="verifyQuote()">verify</button>
         </div>
-        <div id="verify-result" class="meta-line" style="margin-top:6px;margin-bottom:0;"></div>
+        <div id="verify-result" class="verify-out hidden"></div>
       </div>
 
-      <div class="section-title">Resident Pages in RAM (<span id="res-count">0</span>)</div>
+      <div class="sec"><span>resident</span><span class="sec-cnt" id="res-count">0</span></div>
       <div id="resident-list"></div>
 
-      <div class="section-title">Evicted / Masked Stubs — Context GC (<span id="ev-count">0</span>)</div>
+      <div class="sec"><span>evicted</span><span class="sec-cnt" id="ev-count">0</span></div>
       <div id="evicted-list"></div>
 
-      <div class="section-title">Evidence Atoms (<span id="evid-count">0</span>)</div>
+      <div class="sec"><span>evidence</span><span class="sec-cnt" id="evid-count">0</span></div>
       <div id="evidence-list"></div>
 
-      <div class="section-title">Information Gaps (<span id="gap-count">0</span>)</div>
-      <div style="display:flex;gap:6px;margin-bottom:8px;">
-        <input id="gap-input" type="text" placeholder="Track an open sub-question..." onkeydown="if(event.key==='Enter') addGap()" />
-        <button class="ghost sm" onclick="addGap()">+ Gap</button>
+      <div class="sec"><span>gaps</span><span class="sec-cnt" id="gap-count">0</span></div>
+      <div style="display:flex;gap:6px;padding:8px 14px;border-bottom:1px solid var(--bd);">
+        <input id="gap-input" type="text" placeholder="add gap" onkeydown="if(event.key==='Enter') addGap()" />
+        <button class="ghost sm" onclick="addGap()">+</button>
       </div>
       <div id="gap-list"></div>
     </div>
@@ -229,13 +397,27 @@ dupes(5)</textarea>
 <script>
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const fmtBytes = b => b >= 1048576 ? (b/1048576).toFixed(2)+' MiB' : b >= 1024 ? (b/1024).toFixed(1)+' KiB' : b+' B';
+const fmtCompact = b => b >= 1048576 ? (b/1048576).toFixed(1)+'M' : b >= 1024 ? (b/1024).toFixed(0)+'K' : b+'B';
+const fmtTok = n => n >= 1000000 ? (n/1000000).toFixed(1)+'M' : n >= 10000 ? Math.round(n/1000)+'k' : String(n);
+let lastVerifiedQuote = '';
+let statusTimer = null;
+
+function setStatus(msg, cls = '') {
+  const el = document.getElementById('status-msg');
+  el.className = 'status-msg ' + cls;
+  el.textContent = msg;
+  clearTimeout(statusTimer);
+  if (msg) statusTimer = setTimeout(() => { el.textContent = ''; }, 5000);
+}
+
 function highlightTerms(text, terms) {
-  let html = esc(text);
+  const html = esc(text);
   const clean = (terms || []).filter(t => t && t.length >= 2).sort((a,b) => b.length - a.length);
   if (!clean.length) return html;
   const re = new RegExp('(' + clean.map(t => esc(t).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|') + ')', 'gi');
   return html.replace(re, '<mark>$1</mark>');
 }
+
 document.addEventListener('keydown', e => {
   if (e.key === '/' && !['INPUT','TEXTAREA','SELECT'].includes(document.activeElement.tagName)) {
     e.preventDefault();
@@ -257,69 +439,83 @@ async function refreshAll() {
   const res = await fetch('/api/stats').then(r => r.json());
   const s = res.stats;
   document.getElementById('st-raw').textContent = fmtBytes(s.live_raw_bytes);
-  document.getElementById('st-docs').textContent = `${s.live_docs} docs · ${s.total_lines.toLocaleString()} lines`;
+  document.getElementById('st-docs').textContent = `${s.live_docs} docs`;
   document.getElementById('st-pvm').textContent = fmtBytes(s.total_pvm_bytes);
-  document.getElementById('st-ratio').textContent = `${(s.compression_ratio*100).toFixed(1)}% of raw (no raw copy!)`;
+  document.getElementById('st-ratio').textContent = `${(s.compression_ratio*100).toFixed(1)}%`;
   const denom = Math.max(s.live_raw_bytes, s.total_pvm_bytes, 1);
   const wPct = (s.wavelet_bytes / denom * 100).toFixed(1);
   const saPct = ((s.sampled_sa_bytes + s.sampled_isa_bytes) / denom * 100).toFixed(1);
   const ptPct = (s.page_table_compressed_bytes / denom * 100).toFixed(1);
   document.getElementById('st-ratio-bar').innerHTML =
-    `<div style="width:${wPct}%;background:var(--green)"></div><div style="width:${saPct}%;background:var(--accent)"></div><div style="width:${ptPct}%;background:var(--amber)"></div>`;
+    `<div style="width:${wPct}%;background:#e5e5e5"></div><div style="width:${saPct}%;background:#737373"></div><div style="width:${ptPct}%;background:#eab308"></div>`;
   document.getElementById('st-fm').textContent = fmtBytes(s.fm_index_bytes);
-  document.getElementById('st-fm-bd').textContent = `WT ${fmtBytes(s.wavelet_bytes)} · SA ${fmtBytes(s.sampled_sa_bytes)} · ISA ${fmtBytes(s.sampled_isa_bytes)}`;
+  document.getElementById('st-fm-rate').textContent = `SA/${s.sa_rate}`;
+  const fmBd = document.getElementById('st-fm-bd');
+  fmBd.textContent = `wt ${fmtCompact(s.wavelet_bytes)} · sa ${fmtCompact(s.sampled_sa_bytes)} · isa ${fmtCompact(s.sampled_isa_bytes)}`;
+  fmBd.title = `Wavelet ${fmtBytes(s.wavelet_bytes)} · SA ${fmtBytes(s.sampled_sa_bytes)} · ISA ${fmtBytes(s.sampled_isa_bytes)}`;
   document.getElementById('st-pages').textContent = s.total_pages.toLocaleString();
-  document.getElementById('st-tokens').textContent = `~${s.total_est_tokens.toLocaleString()} est. tokens`;
+  document.getElementById('st-tokens').textContent = `${fmtTok(s.total_est_tokens)} tok`;
   document.getElementById('st-segs').textContent = s.segment_count;
-  document.getElementById('st-tomb').textContent = `${s.tombstoned_docs} tombstones · SA/${s.sa_rate}`;
+  document.getElementById('st-tomb').textContent = `${s.tombstoned_docs} tomb`;
   renderSession(res.session);
 }
 
 function renderSession(vm) {
+  const pct = Math.min(100, vm.utilization_pct || 0);
   document.getElementById('st-ram').textContent = `${vm.used_tokens} / ${vm.budget_tokens}`;
-  document.getElementById('st-ram-bar').style.width = Math.min(100, vm.utilization_pct) + '%';
+  document.getElementById('st-ram-pct').textContent = `${pct.toFixed(0)}%`;
+  document.getElementById('st-ram-bar').style.width = pct + '%';
   document.getElementById('res-count').textContent = vm.resident_pages.length;
   document.getElementById('ev-count').textContent = vm.evicted_stubs.length;
   document.getElementById('evid-count').textContent = vm.evidence.length;
   document.getElementById('gap-count').textContent = vm.gaps.length;
 
   document.getElementById('resident-list').innerHTML = vm.resident_pages.length ? vm.resident_pages.map(p => `
-    <div class="card">
-      <div class="card-head">
-        <div>
-          <span class="addr">${esc(p.addr)}</span>
-          <span class="pill">${esc(p.lines)}</span>
-          <span class="pill">~${p.est_tokens} tok</span>
-          ${p.pinned ? '<span class="pill warn">PINNED</span>' : ''}
+    <div class="srow">
+      <div class="srow-left">
+        <div class="srow-line">
+          <span class="addr" onclick="viewPage(this.dataset.a)" data-a="${esc(p.addr)}">${esc(p.addr)}</span>
+          ${p.pinned ? '<span class="tag warn">pin</span>' : ''}
         </div>
-        <div style="display:flex;gap:4px;">
-          <button class="ghost sm" onclick="viewPage('${esc(p.addr)}')">View</button>
-          <button class="danger sm" onclick="evictPage('${esc(p.addr)}')">Evict GC</button>
-        </div>
+        <div class="srow-sub">${esc(p.lines)} · ${p.est_tokens}t · ${esc(p.title)}</div>
       </div>
-      <div style="font-size:12px;color:var(--muted);margin-top:3px;">${esc(p.title)}</div>
-    </div>`).join('') : '<div class="meta-line">No pages resident. Click "Page-In" on any search result or tree node.</div>';
+      <div class="actions">
+        <button class="link" onclick="viewPage(this.dataset.a)" data-a="${esc(p.addr)}">view</button>
+        <button class="link rm" onclick="evictPage(this.dataset.a)" data-a="${esc(p.addr)}">evict</button>
+      </div>
+    </div>`).join('') : '<div class="empty">—</div>';
 
   document.getElementById('evicted-list').innerHTML = vm.evicted_stubs.length ? vm.evicted_stubs.map(st => `
-    <div class="card" style="opacity:0.75;padding:7px 10px;">
-      <span class="pill">MASKED</span> <span class="addr">${esc(st.addr)}</span>
-      <span style="font-size:11px;color:var(--muted);"> — ${esc(st.digest)} (evidence: ${JSON.stringify(st.retained_evidence_ids)})</span>
-    </div>`).join('') : '<div class="meta-line">None evicted yet.</div>';
+    <div class="srow" style="opacity:0.7;">
+      <div class="srow-left">
+        <div class="srow-line">
+          <span class="tag">gc</span>
+          <span class="addr" onclick="viewPage(this.dataset.a)" data-a="${esc(st.addr)}">${esc(st.addr)}</span>
+        </div>
+        <div class="srow-sub">${esc(st.digest)}${st.retained_evidence_ids?.length ? ' · E' + st.retained_evidence_ids.join(',E') : ''}</div>
+      </div>
+    </div>`).join('') : '<div class="empty">—</div>';
 
   document.getElementById('evidence-list').innerHTML = vm.evidence.length ? vm.evidence.map(e => `
-    <div class="card" style="padding:8px 10px;">
-      <div class="card-head">
-        <span style="font-size:12px;font-weight:600;">E${e.id}: ${esc(e.claim)}</span>
-        <span class="pill ${e.verified_by_fm ? 'ok' : 'bad'}">${e.verified_by_fm ? 'FM VERIFIED' : 'UNVERIFIED'}</span>
+    <div class="srow">
+      <div class="srow-left">
+        <div class="srow-line">
+          <span class="tag ${e.verified_by_fm ? 'ok' : 'err'}">${e.verified_by_fm ? 'ok' : 'miss'}</span>
+          <span class="mono" style="font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">E${e.id} ${esc(e.claim)}</span>
+        </div>
+        <div class="srow-sub">${esc(e.page_addr)}:L${e.line} · "${esc(e.quote)}"</div>
       </div>
-      <div class="meta-line" style="margin:3px 0 0;">${esc(e.page_addr)}:L${e.line} — "${esc(e.quote)}"</div>
-    </div>`).join('') : '<div class="meta-line">No recorded evidence atoms yet.</div>';
+    </div>`).join('') : '<div class="empty">—</div>';
 
   document.getElementById('gap-list').innerHTML = vm.gaps.length ? vm.gaps.map(g => `
-    <div class="card" style="padding:7px 10px;">
-      <span class="pill ${g.status==='open'?'warn':'ok'}">${esc(g.status.toUpperCase())}</span>
-      <span style="font-size:12px;margin-left:6px;">G${g.id}: ${esc(g.question)}</span>
-    </div>`).join('') : '<div class="meta-line">No open gaps.</div>';
+    <div class="srow">
+      <div class="srow-left">
+        <div class="srow-line">
+          <span class="tag ${g.status==='open'?'warn':'ok'}">${esc(g.status)}</span>
+          <span style="font-size:12px;">G${g.id} ${esc(g.question)}</span>
+        </div>
+      </div>
+    </div>`).join('') : '<div class="empty">—</div>';
 }
 
 async function runSearch() {
@@ -327,105 +523,109 @@ async function runSearch() {
   const mode = document.getElementById('search-mode').value;
   if (!q) return;
   const res = await fetch(`/api/search?mode=${encodeURIComponent(mode)}&q=${encodeURIComponent(q)}&limit=20`).then(r => r.json());
+  const meta = document.getElementById('search-meta');
   if (res.error) {
-    document.getElementById('search-meta').innerHTML = `<span class="red">${esc(res.error)}</span>`;
+    meta.innerHTML = `<span class="err">${esc(res.error)}</span>`;
     return;
   }
-  const ms = (res.elapsed_us / 1000).toFixed(3);
-  document.getElementById('search-meta').innerHTML = `Mode <b>${esc(mode)}</b> · <b>${res.total}</b> matches in <b class="green">${res.elapsed_us} µs</b> (${ms} ms)`;
+  meta.innerHTML = `<span>${res.total} hits · ${esc(mode)}</span><span class="ok">${res.elapsed_us} µs</span>`;
   const box = document.getElementById('search-results');
 
   if (mode === 'next') {
     box.innerHTML = (res.continuations || []).map(([txt, cnt]) => `
-      <div class="card" style="padding:8px 12px;display:flex;justify-content:space-between;font-family:var(--mono);font-size:12px;">
-        <span>${esc(q)}<b class="cyan">${esc(txt)}</b></span>
-        <span class="pill">${cnt}×</span>
-      </div>`).join('') || '<div class="meta-line">No continuations.</div>';
+      <div class="srow mono" style="font-size:12px;">
+        <span><span class="dim">${esc(q)}</span>${esc(txt)}</span>
+        <span class="dim">${cnt}</span>
+      </div>`).join('') || '<div class="empty">0 hits</div>';
     return;
   }
 
   if (mode === 'pages') {
     box.innerHTML = (res.hits || []).map(h => `
-      <div class="card">
-        <div class="card-head">
-          <div>
-            <span class="addr">${esc(h.page_addr)}</span>
-            <span class="pill">${esc(h.kind)}</span>
-            <span class="pill">L${h.line_start}-L${h.line_end}</span>
-            <span class="pill">~${h.est_tokens} tok</span>
-            <span class="pill ok">score ${h.score}</span>
+      <div class="row">
+        <div class="row-head">
+          <div class="row-meta">
+            <span class="addr" onclick="viewPage(this.dataset.a)" data-a="${esc(h.page_addr)}">${esc(h.page_addr)}</span>
+            <span class="kv">${esc(h.kind)}</span>
+            <span class="kv">L${h.line_start}-${h.line_end}</span>
+            <span class="kv">${h.est_tokens}t</span>
+            <span class="kv ok">${h.score}</span>
           </div>
-          <div style="display:flex;gap:5px;">
-            <button class="ghost sm" onclick="viewPage('${esc(h.page_addr)}')">Read</button>
-            <button class="sm" onclick="pageIn('${esc(h.page_addr)}')">Page-In</button>
+          <div class="actions">
+            <button class="link" onclick="viewPage(this.dataset.a)" data-a="${esc(h.page_addr)}">read</button>
+            <button class="ghost sm" onclick="pageIn(this.dataset.a)" data-a="${esc(h.page_addr)}">mount</button>
           </div>
         </div>
-        <div style="font-weight:600;margin-top:4px;">${esc(h.title)}</div>
-        ${h.summary ? `<div style="font-size:12px;color:var(--green);margin-top:2px;">Summary: ${esc(h.summary)}</div>` : ''}
-        <div class="meta-line" style="margin:3px 0 0;">matched: ${esc((h.matched_terms||[]).join(', '))} (${h.total_hits} hits)</div>
+        <div class="row-title">
+          <span>${esc(h.title)}</span>
+          <span class="mono dim" style="font-size:11px;">${h.total_hits}×</span>
+        </div>
+        ${h.summary ? `<div class="srow-sub ok" style="margin-top:2px;">${esc(h.summary)}</div>` : ''}
         <div class="snippet">${highlightTerms(h.snippet, h.matched_terms)}</div>
-      </div>`).join('') || '<div class="meta-line">No pages matched.</div>';
+      </div>`).join('') || '<div class="empty">0 hits</div>';
     return;
   }
 
   box.innerHTML = (res.hits || []).map(h => `
-    <div class="card">
-      <div class="card-head">
-        <div>
-          <span class="addr">${esc(h.page_addr)}</span>
-          <span class="pill">L${h.line}:${h.col}</span>
-          <span class="pill">${esc(h.page_title)}</span>
+    <div class="row">
+      <div class="row-head">
+        <div class="row-meta">
+          <span class="addr" onclick="viewPage(this.dataset.a)" data-a="${esc(h.page_addr)}">${esc(h.page_addr)}</span>
+          <span class="kv">L${h.line}:${h.col}</span>
+          <span class="kv">${esc(h.page_title)}</span>
         </div>
-        <div style="display:flex;gap:5px;">
-          <button class="ghost sm" onclick="viewPage('${esc(h.page_addr)}')">Read</button>
-          <button class="sm" onclick="pageIn('${esc(h.page_addr)}')">Page-In</button>
+        <div class="actions">
+          <button class="link" onclick="viewPage(this.dataset.a)" data-a="${esc(h.page_addr)}">read</button>
+          <button class="ghost sm" onclick="pageIn(this.dataset.a)" data-a="${esc(h.page_addr)}">mount</button>
         </div>
       </div>
       <div class="snippet">${mode === 'exact' ? highlightTerms(h.snippet, [q]) : esc(h.snippet)}</div>
-    </div>`).join('') || '<div class="meta-line">0 exact hits.</div>';
+    </div>`).join('') || '<div class="empty">0 hits</div>';
 }
 
 async function loadTree() {
   const f = document.getElementById('tree-filter').value;
   const res = await fetch(`/api/tree?filter=${encodeURIComponent(f)}&depth=5`).then(r => r.json());
   document.getElementById('tree-container').innerHTML = (res.docs || []).map(d => `
-    <div class="card">
-      <div class="card-head" style="margin-bottom:6px;">
-        <div>
-          <b>${esc(d.path)}</b>
-          <span class="pill">${esc(d.language)}</span>
-          <span class="pill">~${d.est_tokens} tok</span>
-          ${d.metadata?.version ? `<span class="pill ok">v${esc(d.metadata.version)}</span>` : ''}
-          ${d.metadata?.status ? `<span class="pill warn">${esc(d.metadata.status)}</span>` : ''}
-          ${d.metadata?.supersedes ? `<span class="pill warn">supersedes ${esc(d.metadata.supersedes)}</span>` : ''}
-        </div>
+    <div>
+      <div class="doc-head">
+        <span style="color:var(--fg);font-weight:600;">${esc(d.path)}</span>
+        <span class="dim">${esc(d.language)}</span>
+        <span class="dim">${d.est_tokens}t</span>
+        ${d.metadata?.version ? `<span class="tag">v${esc(d.metadata.version)}</span>` : ''}
+        ${d.metadata?.status ? `<span class="tag warn">${esc(d.metadata.status)}</span>` : ''}
       </div>
       ${d.pages.map(p => `
-        <div class="tree-row" style="padding-left:${p.depth*16+6}px;">
-          <div style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
-            <span class="addr">${esc(p.addr.split('#')[1])}</span>
-            <span class="pill">${esc(p.kind)}</span>
-            <span>${esc(p.title)}</span>
-            <span style="color:var(--muted);font-family:var(--mono);font-size:11px;"> L${p.line_start}-${p.line_end} (~${p.est_tokens}t)</span>
+        <div class="tree-row" style="padding-left:${p.depth*14+14}px;">
+          <div class="tree-left">
+            <span class="mono dim" style="font-size:11px;">#${esc(p.addr.split('#')[1])}</span>
+            <span class="mono dim" style="font-size:10.5px;">${esc(p.kind)}</span>
+            <span style="overflow:hidden;text-overflow:ellipsis;">${esc(p.title)}</span>
+            <span class="mono dim" style="font-size:10.5px;">L${p.line_start}-${p.line_end} · ${p.est_tokens}t</span>
           </div>
-          <div style="display:flex;gap:4px;flex-shrink:0;">
-            <button class="ghost sm" onclick="viewPage('${esc(p.addr)}')">Read</button>
-            <button class="sm" onclick="pageIn('${esc(p.addr)}')">Page-In</button>
+          <div class="actions">
+            <button class="link" onclick="viewPage(this.dataset.a)" data-a="${esc(p.addr)}">read</button>
+            <button class="link" onclick="pageIn(this.dataset.a)" data-a="${esc(p.addr)}">mount</button>
           </div>
         </div>`).join('')}
-    </div>`).join('') || '<div class="meta-line">No documents indexed.</div>';
+    </div>`).join('') || '<div class="empty">—</div>';
 }
 
 async function viewPage(addr) {
   const res = await fetch(`/api/page?addr=${encodeURIComponent(addr)}`).then(r => r.json());
   switchTab('viewer', document.querySelectorAll('.pane:first-child .tab')[4]);
+  const meta = document.getElementById('viewer-meta');
   if (res.error) {
-    document.getElementById('viewer-meta').innerHTML = `<span class="red">${esc(res.error)}</span>`;
+    meta.innerHTML = `<span class="err">${esc(res.error)}</span>`;
     return;
   }
   const p = res.page;
-  document.getElementById('viewer-meta').innerHTML =
-    `<b class="cyan">${esc(p.addr)}</b> · ${esc(p.title)} · L${p.line_start}-L${p.line_end} · ~${p.est_tokens} tok · reconstructed losslessly from BWT in <b class="green">${res.elapsed_us} µs</b>`;
+  meta.innerHTML = `
+    <span style="color:var(--fg);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(p.addr)} <span class="dim">· L${p.line_start}-${p.line_end} · ${p.est_tokens}t</span></span>
+    <span style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
+      <span class="ok">${res.elapsed_us} µs</span>
+      <button class="ghost sm" onclick="pageIn(this.dataset.a)" data-a="${esc(p.addr)}">mount</button>
+    </span>`;
   document.getElementById('viewer-content').textContent = res.content;
 }
 
@@ -434,7 +634,7 @@ async function pageIn(addr) {
     method: 'POST', headers: {'Content-Type':'application/json'},
     body: JSON.stringify({ addr, pin: false })
   }).then(r => r.json());
-  if (res.error) { alert(res.error); return; }
+  if (res.error) { setStatus(res.error, 'err'); return; }
   renderSession(res.session);
 }
 
@@ -460,20 +660,23 @@ async function verifyQuote() {
   }).then(r => r.json());
   const v = res.verification;
   const el = document.getElementById('verify-result');
+  el.classList.remove('hidden');
   if (v.verified) {
+    lastVerifiedQuote = quote;
     const loc = v.locations[0];
-    el.innerHTML = `<span class="pill ok">VERIFIED (${v.exact_match_count}× in ${res.elapsed_us} µs)</span> ${esc(loc.page_addr)}:L${loc.line} <button class="ghost sm" style="margin-left:6px;" onclick="saveVerified('${esc(quote.replace(/'/g,"\\'"))}')">+ Record Evidence</button>`;
+    el.innerHTML = `<span class="tag ok">verified ${v.exact_match_count}×</span><span class="dim">${res.elapsed_us} µs</span><span class="addr" style="font-size:11px;" onclick="viewPage(this.dataset.a)" data-a="${esc(loc.page_addr)}">${esc(loc.page_addr)}:L${loc.line}</span><button class="link" onclick="saveVerified()">+ save</button>`;
   } else {
-    el.innerHTML = `<span class="pill bad">NOT FOUND (${res.elapsed_us} µs)</span> Quote does not exist verbatim in corpus!`;
+    el.innerHTML = `<span class="tag err">not found</span><span class="dim">${res.elapsed_us} µs</span>`;
   }
 }
 
-async function saveVerified(quote) {
-  const claim = prompt('Short claim summarizing this quote:', quote.slice(0, 80));
+async function saveVerified() {
+  if (!lastVerifiedQuote) return;
+  const claim = prompt('claim:', lastVerifiedQuote.slice(0, 80));
   if (!claim) return;
   const res = await fetch('/api/vm/evidence', {
     method: 'POST', headers: {'Content-Type':'application/json'},
-    body: JSON.stringify({ claim, quote })
+    body: JSON.stringify({ claim, quote: lastVerifiedQuote })
   }).then(r => r.json());
   renderSession(res.session);
 }
@@ -497,43 +700,47 @@ async function runRlm() {
     body: JSON.stringify({ script })
   }).then(r => r.json());
   const out = document.getElementById('rlm-output');
-  if (res.error) { out.innerHTML = `<div class="card red">${esc(res.error)}</div>`; return; }
+  if (res.error) { out.innerHTML = `<div class="row err mono">${esc(res.error)}</div>`; return; }
   out.innerHTML = res.steps.map(st => `
-    <div class="card">
-      <div class="card-head">
-        <span class="addr">L${st.line}: ${esc(st.expr)}</span>
-        <span class="pill ok">${st.elapsed_us} µs</span>
-      </div>
-      <pre class="code" style="margin-top:8px;max-height:220px;">${esc(JSON.stringify(st.result, null, 2))}</pre>
+    <div style="border-bottom:1px solid var(--bd);">
+      <div class="sec"><span style="color:var(--fg);text-transform:none;letter-spacing:0;">L${st.line} ${esc(st.expr)}</span><span class="ok">${st.elapsed_us} µs</span></div>
+      <pre class="code" style="max-height:220px;">${esc(JSON.stringify(st.result, null, 2))}</pre>
     </div>`).join('');
 }
 
 async function loadDupes() {
   const res = await fetch('/api/dupes').then(r => r.json());
-  document.getElementById('conflicts-list').innerHTML = (res.conflicts || []).map(c => `
-    <div class="card">
-      <span class="pill warn">${esc(c.kind)}</span>
-      <span style="margin-left:6px;font-size:12px;">${esc(c.detail)}</span>
-    </div>`).join('') || '<div class="meta-line">No conflicts recorded yet. Run Sleep Compact to analyze version overrides.</div>';
+  const confs = res.conflicts || [];
+  const dupes = res.duplicates || [];
+  document.getElementById('conf-count').textContent = confs.length;
+  document.getElementById('dupe-count').textContent = dupes.length;
 
-  document.getElementById('dupes-list').innerHTML = (res.duplicates || []).map(d => `
-    <div class="card">
-      <div class="card-head">
-        <span class="pill">${d.length} bytes × ${d.count} copies</span>
-        <span class="meta-line" style="margin:0;">${esc(d.occurrences.map(o => o[1]+':L'+o[2]).join(' · '))}</span>
+  document.getElementById('conflicts-list').innerHTML = confs.map(c => `
+    <div class="srow">
+      <div class="srow-line"><span class="tag warn">${esc(c.kind)}</span><span>${esc(c.detail)}</span></div>
+    </div>`).join('') || '<div class="empty">—</div>';
+
+  document.getElementById('dupes-list').innerHTML = dupes.map(d => `
+    <div class="row">
+      <div class="row-head">
+        <div class="row-meta">
+          <span class="tag">${d.length}B × ${d.count}</span>
+          <span>${esc(d.occurrences.map(o => o[1]+':L'+o[2]).join(' · '))}</span>
+        </div>
       </div>
       <div class="snippet">${esc(d.preview)}</div>
-    </div>`).join('') || '<div class="meta-line">No exact repeated blocks >= threshold.</div>';
+    </div>`).join('') || '<div class="empty">—</div>';
 }
 
 async function triggerSleep() {
+  setStatus('compacting...');
   const res = await fetch('/api/sleep', {
     method: 'POST', headers: {'Content-Type':'application/json'},
     body: JSON.stringify({ compact: true, wiki: true })
   }).then(r => r.json());
-  if (res.error) { alert(res.error); return; }
+  if (res.error) { setStatus(res.error, 'err'); return; }
   const r = res.report;
-  alert(`Sleep complete in ${r.elapsed_ms.toFixed(1)} ms\nCompacted segments: ${r.compacted_segments}\nConflicts detected: ${r.conflicts_detected}\nWiki files written: ${r.wiki_files_written}`);
+  setStatus(`compacted ${r.compacted_segments} seg · ${r.elapsed_ms.toFixed(0)} ms · ${r.conflicts_detected} conflicts`, 'ok');
   refreshAll();
   loadDupes();
 }
