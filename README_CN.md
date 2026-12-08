@@ -10,7 +10,7 @@
 [![CI](https://github.com/yichen11818/pagevm/actions/workflows/ci.yml/badge.svg)](https://github.com/yichen11818/pagevm/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/yichen11818/pagevm?color=34d399)](https://github.com/yichen11818/pagevm/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-34d399.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/Rust-单二进制%20(~6.6%20MiB)-38bdf8.svg)](Cargo.toml)
+[![Rust](https://img.shields.io/badge/Rust-单二进制%20(~7.4%20MiB)-38bdf8.svg)](Cargo.toml)
 [![MCP](https://img.shields.io/badge/MCP-17%20个原生工具-fbbf24.svg)](#一键接入-mcp-server)
 
 [English](README.md) | **简体中文**
@@ -90,7 +90,22 @@ irm https://raw.githubusercontent.com/yichen11818/pagevm/main/scripts/install.ps
 | `new-api` (`28.05 MiB`) | SQLite FTS5 (`trigram`) | 98.25 MiB | 350.2% (**8.4×**) | 4.00 s | 675.7 µs (**123×**) | 20/20 | 20/20 | 20/20 |
 | `new-api` (`28.05 MiB`) | `ripgrep` (`rg -F -c`) | 28.05 MiB | 100.0% (2.4×) | **0 s** | *180.8 ms CLI* | exact | exact | exact |
 
-<sub>完整说明见 <a href="docs/BENCHMARKS.md">docs/BENCHMARKS.md</a>（包含单次冷启动 CLI 延迟 <code>45–66 ms</code> vs MCP/HTTP 常驻 <code>3–6 µs</code>、8 阶段构建 Profiler、<code>unicode61</code> 分词差异，以及 <code>ripgrep</code> / FTS5 各自更适合的场景）。</sub>
+<sub>完整说明见 <a href="docs/BENCHMARKS.md">docs/BENCHMARKS.md</a>（含 <code>v0.4.0</code> <code>--mmap</code> 零拷贝打开 <code>0.35–0.67 ms</code>、单次 CLI <code>count</code> 降 <code>44.5%</code>、SIMD 实测说明与 8 阶段 Profiler）。</sub>
+
+### 结构完整性与引文校验：vs 固定切块 RAG
+
+可通过 `python scripts/bench_rag_eval.py <目录> --queries 30` 零 API Key 复现（直接通过 `pagevm --mmap mcp` 常驻服务对比 SQLite FTS5 重叠切块基线）：
+
+| 语料库 | 引擎 / 切块方式 | 磁盘（占原文） | 整词 / 中段 / 中文@5 | **完整代码块保留** | **命中含截断 `` ``` ``** | 库内断块总数 |
+| :--- | :--- | ---: | :---: | :---: | :---: | ---: |
+| `hello-algo` (`8.44 MiB`) | **PageVM 完整结构页 (`.pvm` v4)** | **3.26 MiB (38.6%)** | **100% / 100% / 100%** | **26/30 (87%)** | **0/30 (0%)** | **0（零切块）** |
+| `hello-algo` (`8.44 MiB`) | FTS5 `unicode61` (`512-tok`, 256B 重叠) | 20.46 MiB (242.4%) | 97% / 7% / 23% | 20/27 (74%) | 23/27 (**85%**) | 205 / 5,482 |
+| `hello-algo` (`8.44 MiB`) | FTS5 `trigram` (`512-tok`, 256B 重叠) | 43.39 MiB (514.0%) | 100% / 100% / 100% | 18/26 (69%) | 22/26 (**85%**) | 205 / 5,482 |
+| `hello-algo` (`8.44 MiB`) | FTS5 `trigram` (`128-tok`, 64B 重叠) | 46.30 MiB (548.5%) | 100% / 100% / 100% | 2/19 (11%) | 7/19 (37%) | 397 / 18,144 |
+| `new-api` (`28.05 MiB`) | **PageVM 完整结构页 (`.pvm` v4)** | **11.72 MiB (41.8%)** | **100% / 100% / 100%** | **6/6 (100%)** | **0/6 (0%)** | **0（零切块）** |
+| `new-api` (`28.05 MiB`) | FTS5 `trigram` (`512-tok`, 256B 重叠) | 158.30 MiB (**564.2%**) | 100% / 100% / 100% | 5/7 (71%) | 1/7 (14%) | 31 / 16,897 |
+
+<sub>逐字引文校验（<code>vm_verify_quote</code>）：两库真实引文 <b>30/30 (100%)</b> 通过，篡改/幻觉引文误报 <b>0/30 (0%)</b>；MemR³ 上下文 GC 分别避免整文加载 <b>80,545 / 54,000</b> tokens 并回收 <b>30,969 / 8,683</b> tokens。完整说明见 <a href="docs/BENCHMARKS.md">docs/BENCHMARKS.md</a>。</sub>
 
 ---
 
@@ -165,7 +180,19 @@ pagevm serve --port 7420 --watch .
 
 ## 一键接入 MCP Server
 
-内置 **17 个原生 MCP 工具**（`vm_stat`、`vm_tree`、`vm_count`、`vm_locate`、`vm_search_pages`、`vm_regex`、`vm_page_in`、`vm_read_lines`、`vm_evict`、`vm_record_evidence`、`vm_verify_quote`、`vm_add_gap`、`vm_resolve_gap`、`vm_state`、`vm_links`、`vm_dupes`、`vm_next`），加上 `--watch` 即可在全新仓库免预建库启动并自动增量同步：
+内置 **17 个原生 MCP 工具**（`vm_stat`、`vm_tree`、`vm_count`、`vm_locate`、`vm_search_pages`、`vm_regex`、`vm_page_in`、`vm_read_lines`、`vm_evict`、`vm_record_evidence`、`vm_verify_quote`、`vm_add_gap`、`vm_resolve_gap`、`vm_state`、`vm_links`、`vm_dupes`、`vm_next`），加上 `--watch` 即可在全新仓库免预建库启动并自动增量同步。
+
+**一行命令自动写入配置**（自动安全合并已有 JSON 并生成 `.bak` 备份；支持 `claude-code`、`cursor`、`vscode`、`claude-desktop`、`windsurf`、`antigravity`、`generic`）：
+
+```bash
+pagevm setup claude-code --dry-run   # 先预览合并结果
+pagevm setup claude-code             # 写入 .mcp.json（默认开启 --mmap --watch .）
+pagevm setup cursor                  # 写入 .cursor/mcp.json
+pagevm setup vscode                  # 写入 .vscode/mcp.json
+pagevm doctor                        # 检查 SIMD 内核、PVM1 版本、mmap 状态与 MCP 配置
+```
+
+也可手动配置：
 
 ```json
 {

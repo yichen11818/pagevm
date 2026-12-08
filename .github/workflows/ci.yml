@@ -46,6 +46,8 @@ jobs:
           "$BIN" --store ./.ci_pagevm stat
           "$BIN" --store ./.ci_pagevm --mmap count "ERR_REFRESH_REUSE_4019"
           "$BIN" --store ./.ci_pagevm --mmap --verify verify "ERR_REFRESH_REUSE_4019"
+          "$BIN" --store ./.ci_pagevm --verify doctor
+          "$BIN" setup generic --project ./examples/sample_kb > /dev/null
           "$BIN" --store ./.ci_pagevm sleep --min-dupe-len 100
           "$BIN" --store ./.ci_pagevm verify "ERR_REFRESH_REUSE_4019"
           "$BIN" --store ./.ci_pagevm export ./.ci_export

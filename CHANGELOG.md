@@ -2,6 +2,23 @@
 
 All notable changes to **PageVM** are documented here.
 
+## [0.5.0] - 2026-12-09
+
+### Added
+- **One-command MCP client setup (`pagevm setup <client>`, `src/server/setup.rs`)**: safely merges (or removes via `--remove`) the `pagevm` MCP stdio server entry (`--mmap --watch <project> --budget 16384`) into **Claude Code** (`.mcp.json`), **Cursor** (`.cursor/mcp.json`), **VS Code** (`.vscode/mcp.json` using `"servers"` + `"type": "stdio"`), **Claude Desktop**, **Windsurf**, **Antigravity**, or prints a canonical snippet (`generic`). Preserves all unrelated keys and sibling servers, creates a `.bak` backup before modifying existing files, aborts instead of overwriting invalid/JSONC files, and supports `--dry-run`, `--json`, `--config <path>`, `--no-mmap`, and `--no-watch`.
+- **Environment & store diagnostics (`pagevm doctor`)**: inspects binary path & version, active runtime SIMD popcount kernel (`avx2+popcnt` / `popcnt` / `neon` / `scalar`), `.pagevm` store health, per-segment `PVM1` header versions (`v3` vs `v4`), `mmap_zero_copy` open latency, optional `--verify` CRC32 check, MCP client config detection (without exposing sibling secrets), and actionable compaction/upgrade hints.
+- **Reproducible Repository QA & Structural Integrity Evaluation Harness (`scripts/bench_rag_eval.py`)**: zero-dependency, zero-API-key Python harness benchmarking PageVM's persistent `pagevm --mmap mcp` JSON-RPC 2.0 server against fixed-size overlapping chunk RAG baselines (`SQLite FTS5 unicode61` 2048 B & `trigram` 2048 B / 512 B) over the exact same `.gitignore`-filtered files (Evidence Recall@5 across whole symbols / mid-word substrings / unsegmented CJK / fenced code-block sections, **severed `` ``` `` code-fence rate**, verbatim citation verification true/false-positive rate, MemR³ Context GC token telemetry, and disk footprint).
+- **Glama MCP directory ownership descriptor (`glama.json`)** for listing & verifying ownership on `glama.ai`.
+
+### Fixed
+- **Code-fence-aware Markdown leaf subdivision (`src/mmu/parser.rs`)**: `subdivide_large_leaves()` previously split oversized (`> 12 KiB`) Markdown leaf sections on blank lines without tracking CommonMark `` ``` `` / `~~~` fenced code blocks. Added `update_md_fence()` so child `ParagraphGroup` pages never slice mid-code-fence (with a `48 KiB` hard cap for pathological unclosed fences). Cuts severed `` ``` `` fences in retrieved `hello-algo` hits from **`3/30 (10%)` to `0/30 (0%)`** (vs **`85%`** severed fences under 512-token fixed chunking!).
+- **High-frequency `verify_quote(..., Some(doc_filter))` false negatives (`src/mmu/store.rs`)**: previously capped global `locate()` at `16` suffix-array rows before filtering by `doc_path`, so genuine quotes appearing in `> 16` files (e.g., shared imports/headers across a monorepo) could return `UNVERIFIED`. Now scans matching live doc(s) directly whenever `total > 16`, restoring `new-api` verbatim quote verification from **`28/30 (93%)` to `30/30 (100%)`** (`0/30` false positives on mutated quotes).
+
+### Tests / CI
+- Added 2 integration tests (**21 total Rust tests**): `test_mcp_setup_merge_backup_vscode_remove_and_doctor` and `test_markdown_subdivide_keeps_fences_intact_and_verify_quote_high_freq_doc_filter`.
+- Added `pagevm --verify doctor` and `pagevm setup generic` checks to the cross-platform CI smoke test.
+- Zero new external Rust dependencies (`.pvm` format remains **`PVM1` v4**, transparently compatible with v3 stores).
+
 ## [0.4.0] - 2026-12-08
 
 ### Added

@@ -10,7 +10,7 @@
 [![CI](https://github.com/yichen11818/pagevm/actions/workflows/ci.yml/badge.svg)](https://github.com/yichen11818/pagevm/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/yichen11818/pagevm?color=34d399)](https://github.com/yichen11818/pagevm/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-34d399.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/Rust-Single%20Binary%20(~6.6%20MiB)-38bdf8.svg)](Cargo.toml)
+[![Rust](https://img.shields.io/badge/Rust-Single%20Binary%20(~7.4%20MiB)-38bdf8.svg)](Cargo.toml)
 [![MCP](https://img.shields.io/badge/MCP-17%20Native%20Tools-fbbf24.svg)](#drop-in-mcp-server)
 
 **English** | [简体中文](README_CN.md)
@@ -90,7 +90,22 @@ Reproducible via `python scripts/bench_compare.py <dir>` (`20` whole identifiers
 | `new-api` (`28.05 MiB`) | SQLite FTS5 (`trigram`) | 98.25 MiB | 350.2% (**8.4×**) | 4.00 s | 675.7 µs (**123×**) | 20/20 | 20/20 | 20/20 |
 | `new-api` (`28.05 MiB`) | `ripgrep` (`rg -F -c`) | 28.05 MiB | 100.0% (2.4×) | **0 s** | *180.8 ms CLI* | exact | exact | exact |
 
-<sub>See <a href="docs/BENCHMARKS.md">docs/BENCHMARKS.md</a> for cold CLI latencies (<code>45–66 ms</code> for single-shot <code>pagevm count</code> incl. CRC32 reload vs <code>3–6 µs</code> resident in MCP/HTTP), full per-phase build profiler numbers, <code>unicode61</code> tokenization caveats, and an honest breakdown of where <code>ripgrep</code> and FTS5 win.</sub>
+<sub>See <a href="docs/BENCHMARKS.md">docs/BENCHMARKS.md</a> for <code>v0.4.0</code> zero-copy <code>--mmap</code> (<code>0.35–0.67 ms</code> FM-only open, <code>-44.5%</code> single-shot CLI <code>count</code>), SIMD popcount findings, full per-phase build profiler numbers, <code>unicode61</code> tokenization caveats, and where <code>ripgrep</code> / FTS5 win.</sub>
+
+### Structural Integrity & Citation Proof vs Fixed-Chunk RAG
+
+Reproducible via `python scripts/bench_rag_eval.py <dir> --queries 30` (zero API keys; drives PageVM over its real `pagevm --mmap mcp` stdio server against overlapping chunked SQLite FTS5 baselines on the exact same `.gitignore`-filtered files):
+
+| Corpus | Engine / Chunking | Disk (`% Raw`) | Symbol / Mid / CJK@5 | **Full Block Intact** | **Severed `` ``` `` Fence** | Broken-Fence Chunks in DB |
+| :--- | :--- | ---: | :---: | :---: | :---: | ---: |
+| `hello-algo` (`8.44 MiB`) | **PageVM intact pages (`.pvm` v4)** | **3.26 MiB (38.6%)** | **100% / 100% / 100%** | **26/30 (87%)** | **0/30 (0%)** | **0 (zero-chunk)** |
+| `hello-algo` (`8.44 MiB`) | FTS5 `unicode61` (`512-tok`, 256B ovlp) | 20.46 MiB (242.4%) | 97% / 7% / 23% | 20/27 (74%) | 23/27 (**85%**) | 205 / 5,482 |
+| `hello-algo` (`8.44 MiB`) | FTS5 `trigram` (`512-tok`, 256B ovlp) | 43.39 MiB (514.0%) | 100% / 100% / 100% | 18/26 (69%) | 22/26 (**85%**) | 205 / 5,482 |
+| `hello-algo` (`8.44 MiB`) | FTS5 `trigram` (`128-tok`, 64B ovlp) | 46.30 MiB (548.5%) | 100% / 100% / 100% | 2/19 (11%) | 7/19 (37%) | 397 / 18,144 |
+| `new-api` (`28.05 MiB`) | **PageVM intact pages (`.pvm` v4)** | **11.72 MiB (41.8%)** | **100% / 100% / 100%** | **6/6 (100%)** | **0/6 (0%)** | **0 (zero-chunk)** |
+| `new-api` (`28.05 MiB`) | FTS5 `trigram` (`512-tok`, 256B ovlp) | 158.30 MiB (**564.2%**) | 100% / 100% / 100% | 5/7 (71%) | 1/7 (14%) | 31 / 16,897 |
+
+<sub>Verbatim quote verification (<code>vm_verify_quote</code>): <b>30/30 (100%)</b> real quotes verified and <b>0/30 (0%)</b> false positives on mutated quotes across both repos. MemR³ session GC avoided <b>80,545</b> / <b>54,000</b> full-doc tokens while reclaiming <b>30,969</b> / <b>8,683</b> tokens on eviction. Trade-off: intact pages average larger per-hit mounts (<code>1,480–2,085</code> tokens vs <code>155–672</code> for fixed chunks). Full details in <a href="docs/BENCHMARKS.md">docs/BENCHMARKS.md</a>.</sub>
 
 ---
 
@@ -214,7 +229,17 @@ Single-binary monochrome inspector (zero Node/npm runtime): `search` (`/` focus)
 
 PageVM ships a **native JSON-RPC 2.0 MCP stdio server** exposing **17 virtual memory tools** (`vm_stat`, `vm_tree`, `vm_count`, `vm_locate`, `vm_search_pages`, `vm_regex`, `vm_page_in`, `vm_read_lines`, `vm_evict`, `vm_record_evidence`, `vm_verify_quote`, `vm_add_gap`, `vm_resolve_gap`, `vm_state`, `vm_links`, `vm_dupes`, `vm_next`). Pass `--watch <dir>` to auto-create the store and incrementally re-index edited files in the background.
 
-**Claude Desktop / Claude Code** (`examples/mcp_claude_desktop.json`):
+**One-command setup** (safely merges into existing JSON with `.bak` backup; supports `claude-code`, `cursor`, `vscode`, `claude-desktop`, `windsurf`, `antigravity`, and `generic`):
+
+```bash
+pagevm setup claude-code --dry-run   # preview first
+pagevm setup claude-code             # writes .mcp.json (with --mmap --watch .)
+pagevm setup cursor                  # writes .cursor/mcp.json
+pagevm setup vscode                  # writes .vscode/mcp.json (`servers` + `stdio`)
+pagevm doctor                        # verify SIMD kernel, PVM1 version, mmap & MCP configs
+```
+
+Or configure manually (**Claude Desktop / Claude Code**, `examples/mcp_claude_desktop.json`):
 
 ```json
 {
@@ -295,7 +320,7 @@ Every retrieval design makes trade-offs. Here is where PageVM is **not** magic:
 - [ ] Optional `tree-sitter` parser feature for deeper AST symbol & call-graph pages
 - [ ] Built-in PDF / DOCX layout-preserving ingestion adapter
 - [ ] Native PyO3 / `pip install pagevm` prebuilt wheels & Homebrew formula
-- [ ] Standardized Multi-Hop QA & Repository QA evaluation harness
+- [x] Standardized Multi-Hop QA & Repository QA evaluation harness (`v0.5.0`, `scripts/bench_rag_eval.py`)
 
 ---
 

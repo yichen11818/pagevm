@@ -144,3 +144,39 @@ python scripts/bench_compare.py /path/to/new-api    --sa-rate 64 --isa-rate 128 
   - Use **SQLite FTS5** when you already live in SQL and need relational joins over word-tokenized prose (or fast `unicode61` rebuilds).
   - Use **vector search** when queries are pure paraphrases with zero lexical overlap (`"automobile"` → `"car"`) and no reasoning agent loop is available.
   - Use **PageVM** when you want an **LLM memory layer** combining **sub-raw lossless storage (`38.6–41.8%`)**, **single-digit microsecond exact/CJK/substring search**, **zero-chunk structural page addresses**, **verbatim citation verification**, and a **MemR³ working-memory pager over MCP**.
+
+---
+
+## Repository QA & Structural Integrity Evaluation (`v0.5.0`)
+
+Reproducible with zero LLM API keys via [`scripts/bench_rag_eval.py`](../scripts/bench_rag_eval.py). Every baseline indexes the **exact same `.gitignore`-filtered files** exported directly from `.pvm`, while PageVM runs over its persistent `pagevm --mmap mcp` JSON-RPC 2.0 server (`--sa-rate 64 --isa-rate 128 --queries 30`, `v0.5.0` release binary `7,708,160 B` / `7.35 MiB`):
+
+```bash
+python scripts/bench_rag_eval.py /path/to/hello-algo --sa-rate 64 --isa-rate 128 --queries 30
+python scripts/bench_rag_eval.py /path/to/new-api    --sa-rate 64 --isa-rate 128 --queries 30
+```
+
+### `hello-algo` (`3,276` docs, `454` Markdown, `8.44 MiB` raw)
+
+| Engine / Chunking | Disk (`% Raw`) | Symbol@5 | Mid-Word@5 | CJK@5 | Code-Block Recall | **Full Block Intact** | **Severed `` ``` `` Fence** | Avg Hit Tok | Broken-Fence Chunks in DB |
+| :--- | ---: | :---: | :---: | :---: | :---: | :---: | :---: | ---: | ---: |
+| **PageVM intact pages (`.pvm` v4)** | **3.26 MiB (38.6%)** | **30/30 (100%)** | **30/30 (100%)** | **30/30 (100%)** | **30/30 (100%)** | **26/30 (87%)** | **0/30 (0%)** | 2,085 | **0 (zero-chunk)** |
+| FTS5 `unicode61` (2048 B, 256 B ovlp) | 20.46 MiB (242.4%) | 29/30 (97%) | 2/30 (7%) | 7/30 (23%) | 27/30 (90%) | 20/27 (74%) | 23/27 (**85%**) | 672 | 205 / 5,482 |
+| FTS5 `trigram` (2048 B, 256 B ovlp) | 43.39 MiB (514.0%) | 30/30 (100%) | 30/30 (100%) | 30/30 (100%) | 26/30 (87%) | 18/26 (69%) | 22/26 (**85%**) | 654 | 205 / 5,482 |
+| FTS5 `trigram` (512 B, 64 B ovlp) | 46.30 MiB (548.5%) | 30/30 (100%) | 30/30 (100%) | 30/30 (100%) | 19/30 (63%) | 2/19 (11%) | 7/19 (37%) | 155 | 397 / 18,144 |
+
+- **Verbatim quote verification (`vm_verify_quote`)**: real **30/30 (100%)**, mutated/hallucinated false positives **0/30 (0%)**.
+- **MemR³ working-memory GC sample**: `30` pages mounted, `143,099` touched doc tokens, **`80,545` full-doc tokens avoided**, **`30,969` tokens reclaimed by GC** on eviction.
+
+### `new-api` (`2,802` docs, `27` Markdown, `28.05 MiB` raw)
+
+| Engine / Chunking | Disk (`% Raw`) | Symbol@5 | Mid-Word@5 | CJK@5 | Code-Block Recall | **Full Block Intact** | **Severed `` ``` `` Fence** | Avg Hit Tok | Broken-Fence Chunks in DB |
+| :--- | ---: | :---: | :---: | :---: | :---: | :---: | :---: | ---: | ---: |
+| **PageVM intact pages (`.pvm` v4)** | **11.72 MiB (41.8%)** | **30/30 (100%)** | **30/30 (100%)** | **30/30 (100%)** | 6/7 (86%) | **6/6 (100%)** | **0/6 (0%)** | 1,480 | **0 (zero-chunk)** |
+| FTS5 `unicode61` (2048 B, 256 B ovlp) | 74.61 MiB (265.9%) | 23/30 (77%) | 0/30 (0%) | 4/30 (13%) | 6/7 (86%) | 5/6 (83%) | 1/6 (17%) | 665 | 31 / 16,897 |
+| FTS5 `trigram` (2048 B, 256 B ovlp) | 158.30 MiB (564.2%) | 30/30 (100%) | 30/30 (100%) | 30/30 (100%) | **7/7 (100%)** | 5/7 (71%) | 1/7 (14%) | 650 | 31 / 16,897 |
+| FTS5 `trigram` (512 B, 64 B ovlp) | 162.05 MiB (577.6%) | 30/30 (100%) | 30/30 (100%) | 30/30 (100%) | 5/7 (71%) | 2/5 (40%) | 2/5 (40%) | 182 | 111 / 64,428 |
+
+- **Verbatim quote verification (`vm_verify_quote`)**: real **30/30 (100%)**, mutated/hallucinated false positives **0/30 (0%)**.
+- **MemR³ working-memory GC sample**: `6` pages mounted, `62,881` touched doc tokens, **`54,000` full-doc tokens avoided**, **`8,683` tokens reclaimed by GC** on eviction.
+- **Note on real-world bugs caught by this harness in `v0.5.0`**: Initial runs against `v0.4.0` exposed `3/30` odd-fence Markdown `ParagraphGroup` splits on `hello-algo` and `2/30` false-negative `verify_quote(..., Some(doc))` checks on `new-api` lines repeated in `> 16` files. Both fixes landed in `v0.5.0` (`0/30` broken fences, `30/30` quote verification). Disk column reports `.pvm` segment bytes (`manifest.json` adds `~0.79 MiB` on `hello-algo` / `~0.66 MiB` on `new-api`, recorded in `store_total_bytes` in `--json` output). On `hello-algo`, the `4/30` non-full-block PageVM hits mounted a complete sibling heading page from the same document with balanced fences rather than slicing inside a block.
