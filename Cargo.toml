@@ -7,9 +7,19 @@ authors = ["yichen11818"]
 description = "Virtual Memory for LLMs — Zero-chunk, zero-vector knowledge engine powered by compressed FM-Index, native structural page tables, MemR³ evidence-gap GC, RLM recursion, and sleep-time consolidation."
 license = "MIT"
 repository = "https://github.com/yichen11818/pagevm"
-homepage = "https://github.com/yichen11818/pagevm"
+homepage = "https://yichen11818.github.io/pagevm/"
+documentation = "https://github.com/yichen11818/pagevm/tree/main/docs"
 keywords = ["llm", "rag", "fm-index", "mcp", "virtual-memory"]
 categories = ["command-line-utilities", "text-processing", "algorithms", "compression"]
+exclude = [
+    ".github/",
+    "bench_tmp/",
+    "docs/assets/*.gif",
+    "docs/assets/*.png",
+    "site/",
+    "Dockerfile",
+    ".dockerignore",
+]
 
 [lib]
 name = "pagevm"

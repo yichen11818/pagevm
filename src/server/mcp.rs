@@ -345,192 +345,249 @@ fn dispatch_tool(
 }
 
 pub fn tool_definitions() -> Value {
+    let ro = |title: &str| {
+        json!({
+            "title": title,
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false
+        })
+    };
+    let rw = |title: &str, idempotent: bool| {
+        json!({
+            "title": title,
+            "readOnlyHint": false,
+            "destructiveHint": false,
+            "idempotentHint": idempotent,
+            "openWorldHint": false
+        })
+    };
+
     json!([
         {
             "name": "vm_stat",
-            "description": "Inspect PageVM store statistics (raw size vs compressed .pvm self-index ratio, segments, docs, structural pages) and active working-memory RAM utilization.",
-            "inputSchema": { "type": "object", "properties": {} }
+            "description": "Inspect PageVM store statistics (raw size vs compressed .pvm self-index ratio, segments, docs, structural pages) and active working-memory RAM utilization, including token savings avoided and reclaimed by Context GC. Call first to check corpus size and RAM budget.",
+            "annotations": ro("Store & RAM Statistics"),
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
         },
         {
             "name": "vm_tree",
-            "description": "Browse the zero-chunk hierarchical Page Table (documents, headings, functions, classes, config sections) with token estimates and optional sleep-time summaries.",
+            "description": "Browse the zero-chunk hierarchical Page Table (documents, Markdown headings, code functions/classes/structs, config sections) with token estimates and optional sleep-time summaries. Use before vm_page_in to orient yourself without loading full files.",
+            "annotations": ro("Browse Structural Page Table"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "filter": { "type": "string", "description": "Optional substring filter on document path." },
-                    "max_depth": { "type": "integer", "default": 2, "description": "Maximum tree depth to return." }
-                }
+                    "filter": { "type": "string", "description": "Optional case-sensitive substring filter on document relative path (e.g. `src/auth` or `README`)." },
+                    "max_depth": { "type": "integer", "minimum": 0, "maximum": 16, "default": 2, "description": "Maximum structural heading/symbol nesting depth to return." }
+                },
+                "additionalProperties": false
             }
         },
         {
             "name": "vm_count",
-            "description": "Exact O(|pattern|) substring occurrence count via FM-Index backward search (supports English, code identifiers, error codes, and CJK).",
+            "description": "Exact O(|pattern|) substring occurrence count via compressed FM-Index backward search. Supports English, code identifiers, error codes, interior substrings, and unsegmented CJK with zero tokenization blind spots. Use before vm_locate to check hit cardinality.",
+            "annotations": ro("Exact Substring Count"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "pattern": { "type": "string" },
-                    "case_insensitive": { "type": "boolean", "default": false }
+                    "pattern": { "type": "string", "description": "Exact literal substring to count across live documents." },
+                    "case_insensitive": { "type": "boolean", "default": false, "description": "Fold ASCII letter case when counting occurrences." }
                 },
-                "required": ["pattern"]
+                "required": ["pattern"],
+                "additionalProperties": false
             }
         },
         {
             "name": "vm_locate",
-            "description": "Locate exact occurrences of any substring via FM-Index, mapped to enclosing structural page address (doc#pN), line, column, and snippet.",
+            "description": "Locate exact occurrences of any literal substring via FM-Index backward search, mapped to enclosing structural page address (`doc#pN`), 1-indexed line, column, and surrounding context snippet. Use when you know a specific identifier, flag, error code, or phrase.",
+            "annotations": ro("Locate Exact Substring"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "pattern": { "type": "string" },
-                    "case_insensitive": { "type": "boolean", "default": false },
-                    "limit": { "type": "integer", "default": 15 },
-                    "context_bytes": { "type": "integer", "default": 80 }
+                    "pattern": { "type": "string", "description": "Exact literal substring to locate across live documents." },
+                    "case_insensitive": { "type": "boolean", "default": false, "description": "Fold ASCII letter case when locating occurrences." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 15, "description": "Maximum number of hit coordinates to return (capped at 100)." },
+                    "context_bytes": { "type": "integer", "minimum": 0, "maximum": 400, "default": 80, "description": "Bytes of surrounding snippet context on each side of a match (capped at 400)." }
                 },
-                "required": ["pattern"]
+                "required": ["pattern"],
+                "additionalProperties": false
             }
         },
         {
             "name": "vm_search_pages",
-            "description": "Zero-vector, zero-chunk structural page search ranking intact sections/symbols using FM-Index IDF, term coverage, proximity, exact quoted phrases, and title bonuses.",
+            "description": "Zero-vector, zero-chunk structural page search ranking intact sections and code symbols using FM-Index IDF, term coverage, proximity, exact quoted phrases, filename match, and title bonuses. Preferred entry point for multi-word queries; mount top hits with vm_page_in.",
+            "annotations": ro("Search Structural Pages"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string" },
-                    "case_insensitive": { "type": "boolean", "default": true },
-                    "limit": { "type": "integer", "default": 10 }
+                    "query": { "type": "string", "description": "Search query terms; wrap exact multi-word phrases in double quotes." },
+                    "case_insensitive": { "type": "boolean", "default": true, "description": "Fold ASCII letter case during page scoring." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10, "description": "Maximum ranked structural pages to return (capped at 50)." }
                 },
-                "required": ["query"]
+                "required": ["query"],
+                "additionalProperties": false
             }
         },
         {
             "name": "vm_regex",
-            "description": "Run a regular expression search accelerated by FM-Index literal-anchor pre-filtering.",
+            "description": "Run a Rust regular expression search accelerated by FM-Index literal-anchor pre-filtering, returning enclosing page addresses, lines, and snippets. Prefer vm_locate for plain literals.",
+            "annotations": ro("Anchored Regex Search"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "pattern": { "type": "string" },
-                    "limit": { "type": "integer", "default": 15 }
+                    "pattern": { "type": "string", "description": "Rust `regex` syntax pattern to match across live documents." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 15, "description": "Maximum regex matches to return (capped at 100)." }
                 },
-                "required": ["pattern"]
+                "required": ["pattern"],
+                "additionalProperties": false
             }
         },
         {
             "name": "vm_page_in",
-            "description": "Mount an intact structural page (e.g. `docs/spec.md#p3`) from the compressed self-index into working-memory RAM. Automatically LRU-evicts unpinned pages if over budget.",
+            "description": "Mount an intact structural page (e.g. `docs/spec.md#p3`) from the compressed self-index into session working-memory RAM without breaking code fences or scopes. Automatically LRU-evicts unpinned pages if over budget. Does not modify files on disk.",
+            "annotations": rw("Mount Page Into RAM", true),
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "addr": { "type": "string", "description": "Virtual page address (`doc#pN` or `doc`)." },
-                    "pin": { "type": "boolean", "default": false, "description": "Prevent automatic LRU eviction." }
+                    "addr": { "type": "string", "description": "Virtual page address (`doc#pN` from vm_tree/vm_search_pages/vm_locate, or bare `doc`)." },
+                    "pin": { "type": "boolean", "default": false, "description": "If true, protect this page from automatic LRU eviction until explicitly evicted." }
                 },
-                "required": ["addr"]
+                "required": ["addr"],
+                "additionalProperties": false
             }
         },
         {
             "name": "vm_read_lines",
-            "description": "Losslessly reconstruct an exact 1-indexed inclusive line range directly from the compressed .pvm self-index.",
+            "description": "Losslessly reconstruct an exact 1-indexed inclusive line range directly from the compressed .pvm self-index without altering session working-memory RAM.",
+            "annotations": ro("Read Exact Line Range"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "doc": { "type": "string" },
-                    "start": { "type": "integer", "default": 1 },
-                    "end": { "type": "integer", "default": 60 }
+                    "doc": { "type": "string", "description": "Document relative path inside the PageVM store." },
+                    "start": { "type": "integer", "minimum": 1, "default": 1, "description": "1-indexed starting line number (inclusive)." },
+                    "end": { "type": "integer", "minimum": 1, "default": 60, "description": "1-indexed ending line number (inclusive)." }
                 },
-                "required": ["doc", "start", "end"]
+                "required": ["doc", "start", "end"],
+                "additionalProperties": false
             }
         },
         {
             "name": "vm_evict",
-            "description": "Context GC (MemR³): release a digested page from RAM and replace it with a compact masked stub while retaining verified evidence IDs.",
+            "description": "Context GC (MemR³): release a digested page from session working-memory RAM and replace it with a compact 1-line masked stub while retaining all recorded evidence atoms. Does not delete indexed data on disk.",
+            "annotations": rw("Evict Page From RAM", false),
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "addr": { "type": "string" },
-                    "digest": { "type": "string", "description": "Short 1-line summary for the masked stub." }
+                    "addr": { "type": "string", "description": "Virtual page address currently resident in session RAM." },
+                    "digest": { "type": "string", "description": "Optional short 1-line summary retained inside the masked stub." }
                 },
-                "required": ["addr"]
+                "required": ["addr"],
+                "additionalProperties": false
             }
         },
         {
             "name": "vm_record_evidence",
-            "description": "Record a grounded Evidence Atom (`claim` + verbatim `quote`). Automatically verified against the compressed FM-Index to catch hallucinated citations.",
+            "description": "Record a grounded Evidence Atom (`claim` + verbatim `quote`) into the MemR³ session state. Automatically verified against the compressed FM-Index so fabricated or altered quotes are flagged `verified: false`.",
+            "annotations": rw("Record Verified Evidence", false),
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "claim": { "type": "string" },
-                    "quote": { "type": "string", "description": "Exact verbatim substring from the document." },
-                    "doc": { "type": "string", "description": "Optional document path hint." }
+                    "claim": { "type": "string", "description": "Concise factual claim supported by the verbatim quote." },
+                    "quote": { "type": "string", "description": "Exact verbatim substring copied from a live indexed document." },
+                    "doc": { "type": "string", "description": "Optional document relative path filter to verify the quote against." }
                 },
-                "required": ["claim", "quote"]
+                "required": ["claim", "quote"],
+                "additionalProperties": false
             }
         },
         {
             "name": "vm_verify_quote",
-            "description": "Cryptographically check via FM-Index whether a quote exists verbatim in the corpus, returning exact doc/page/line coordinates.",
+            "description": "Check directly against the compressed FM-Index whether a quote exists verbatim in the corpus, returning exact doc/page/line coordinates (or `verified: false` if mutated or absent). Read-only alternative to vm_record_evidence.",
+            "annotations": ro("Verify Verbatim Quote"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "quote": { "type": "string" },
-                    "doc": { "type": "string" }
+                    "quote": { "type": "string", "description": "Exact verbatim text span to verify against the corpus." },
+                    "doc": { "type": "string", "description": "Optional document relative path substring filter." }
                 },
-                "required": ["quote"]
+                "required": ["quote"],
+                "additionalProperties": false
             }
         },
         {
             "name": "vm_add_gap",
-            "description": "Register an open information gap in the MemR³ Evidence-Gap State Machine.",
+            "description": "Register an open information gap (sub-question) in the session's MemR³ Evidence-Gap State Machine for multi-hop investigation. In-memory session state only.",
+            "annotations": rw("Add Evidence Gap", false),
             "inputSchema": {
                 "type": "object",
-                "properties": { "question": { "type": "string" } },
-                "required": ["question"]
+                "properties": {
+                    "question": { "type": "string", "description": "Specific unanswered sub-question to track until resolved." }
+                },
+                "required": ["question"],
+                "additionalProperties": false
             }
         },
         {
             "name": "vm_resolve_gap",
-            "description": "Mark an open information gap as resolved (or unanswerable) linked to verified evidence IDs.",
+            "description": "Mark an open MemR³ information gap as resolved (or explicitly unanswerable) and link it to verified evidence IDs from vm_record_evidence. In-memory session state only.",
+            "annotations": rw("Resolve Evidence Gap", true),
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "id": { "type": "integer" },
-                    "resolution": { "type": "string" },
-                    "evidence_ids": { "type": "array", "items": { "type": "integer" } },
-                    "unanswerable": { "type": "boolean", "default": false }
+                    "id": { "type": "integer", "minimum": 1, "description": "Numeric gap ID returned by vm_add_gap." },
+                    "resolution": { "type": "string", "description": "Concise conclusion answering the gap or explaining why it is unanswerable." },
+                    "evidence_ids": { "type": "array", "items": { "type": "integer" }, "description": "IDs of supporting evidence atoms returned by vm_record_evidence." },
+                    "unanswerable": { "type": "boolean", "default": false, "description": "Set true if the corpus lacks evidence to answer this gap." }
                 },
-                "required": ["id", "resolution"]
+                "required": ["id", "resolution"],
+                "additionalProperties": false
             }
         },
         {
             "name": "vm_state",
-            "description": "Return the full MemR³ working memory snapshot (RAM gauge, faults/hits/evictions, resident pages, masked stubs, verified evidence, open/resolved gaps).",
-            "inputSchema": { "type": "object", "properties": {} }
+            "description": "Return the complete MemR³ working-memory session snapshot: RAM gauge, page faults/hits/evictions, resident pages, masked stubs, verified evidence atoms, and open/resolved gaps.",
+            "annotations": ro("Inspect Session Memory State"),
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
         },
         {
             "name": "vm_links",
-            "description": "List outgoing links/imports and incoming backlinks for a document.",
+            "description": "List outgoing links/imports and incoming backlinks for an indexed document.",
+            "annotations": ro("Document Links & Backlinks"),
             "inputSchema": {
                 "type": "object",
-                "properties": { "doc": { "type": "string" } },
-                "required": ["doc"]
+                "properties": {
+                    "doc": { "type": "string", "description": "Document relative path inside the PageVM store." }
+                },
+                "required": ["doc"],
+                "additionalProperties": false
             }
         },
         {
             "name": "vm_dupes",
-            "description": "List exact repeated text blocks discovered across documents via BWT/LCP (zero embeddings).",
+            "description": "List exact repeated text blocks discovered across documents via Kasai BWT/LCP intervals (zero embeddings).",
+            "annotations": ro("List Exact Repeated Blocks"),
             "inputSchema": {
                 "type": "object",
-                "properties": { "limit": { "type": "integer", "default": 15 } }
+                "properties": {
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 64, "default": 15, "description": "Maximum repeated-block groups to return (capped at 64)." }
+                },
+                "additionalProperties": false
             }
         },
         {
             "name": "vm_next",
-            "description": "Infini-gram style continuation frequency lookup for any exact prefix string.",
+            "description": "Infini-gram style continuation frequency lookup returning the most common byte spans immediately following an exact prefix string.",
+            "annotations": ro("Prefix Continuation Frequencies"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "prefix": { "type": "string" },
-                    "span_bytes": { "type": "integer", "default": 32 },
-                    "top_k": { "type": "integer", "default": 10 }
+                    "prefix": { "type": "string", "description": "Exact literal prefix string to inspect right-hand continuations for." },
+                    "span_bytes": { "type": "integer", "minimum": 1, "maximum": 128, "default": 32, "description": "Number of bytes to extract after each prefix match (capped at 128)." },
+                    "top_k": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10, "description": "Maximum top continuation strings to return (capped at 50)." }
                 },
-                "required": ["prefix"]
+                "required": ["prefix"],
+                "additionalProperties": false
             }
         }
     ])
