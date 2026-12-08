@@ -107,15 +107,22 @@ fn dispatch_tool(
     args: &Value,
 ) -> Value {
     let res: std::result::Result<Value, String> = match name {
-        "vm_stat" => Ok(json!({
-            "store": store.stats(),
-            "ram": {
-                "used_tokens": session.used_tokens(),
-                "budget_tokens": session.budget_tokens(),
-                "evidence_count": session.evidence().len(),
-                "open_gaps": session.open_gap_count()
-            }
-        })),
+        "vm_stat" => {
+            let (touched_doc_tokens, doc_tokens_avoided, tokens_reclaimed_by_gc) =
+                session.token_savings();
+            Ok(json!({
+                "store": store.stats(),
+                "ram": {
+                    "used_tokens": session.used_tokens(),
+                    "budget_tokens": session.budget_tokens(),
+                    "evidence_count": session.evidence().len(),
+                    "open_gaps": session.open_gap_count(),
+                    "touched_doc_tokens": touched_doc_tokens,
+                    "doc_tokens_avoided": doc_tokens_avoided,
+                    "tokens_reclaimed_by_gc": tokens_reclaimed_by_gc
+                }
+            }))
+        }
         "vm_tree" => {
             let filter = args["filter"].as_str().unwrap_or("");
             let max_depth = args["max_depth"].as_u64().unwrap_or(2) as u8;

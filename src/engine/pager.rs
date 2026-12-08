@@ -88,6 +88,19 @@ pub struct SessionSnapshot {
     pub page_faults: u64,
     pub page_hits: u64,
     pub evictions: u64,
+    /// Distinct documents touched via `page_in` during this session (sum of full-document est. tokens).
+    #[serde(default)]
+    pub touched_doc_tokens: u64,
+    /// Distinct structural pages mounted at least once during this session.
+    #[serde(default)]
+    pub unique_pages_mounted: usize,
+    /// Estimated tokens avoided by mounting selective structural pages instead of full documents
+    /// (per-document mounted sum is clamped to full-doc tokens so nested parent+child mounts never inflate savings).
+    #[serde(default)]
+    pub doc_tokens_avoided: u64,
+    /// Cumulative estimated tokens released from working RAM via explicit or LRU Context GC eviction.
+    #[serde(default)]
+    pub tokens_reclaimed_by_gc: u64,
     pub resident_pages: Vec<ResidentPageSummary>,
     pub evicted_stubs: Vec<EvictedStub>,
     pub evidence: Vec<EvidenceAtom>,
@@ -119,6 +132,9 @@ pub struct VirtualMemorySession {
     page_faults: u64,
     page_hits: u64,
     evictions: u64,
+    touched_docs: BTreeMap<String, u32>,
+    mounted_pages_ever: BTreeMap<String, (String, u32)>, // page_addr -> (doc_path, est_tokens)
+    tokens_reclaimed_by_gc: u64,
     resident: BTreeMap<String, ResidentPage>,
     evicted: BTreeMap<String, EvictedStub>,
     evidence: Vec<EvidenceAtom>,
@@ -135,6 +151,9 @@ impl VirtualMemorySession {
             page_faults: 0,
             page_hits: 0,
             evictions: 0,
+            touched_docs: BTreeMap::new(),
+            mounted_pages_ever: BTreeMap::new(),
+            tokens_reclaimed_by_gc: 0,
             resident: BTreeMap::new(),
             evicted: BTreeMap::new(),
             evidence: Vec::new(),
@@ -176,6 +195,9 @@ impl VirtualMemorySession {
         self.page_faults = 0;
         self.page_hits = 0;
         self.evictions = 0;
+        self.touched_docs.clear();
+        self.mounted_pages_ever.clear();
+        self.tokens_reclaimed_by_gc = 0;
         self.resident.clear();
         self.evicted.clear();
         self.evidence.clear();
@@ -276,6 +298,17 @@ impl VirtualMemorySession {
             .map(|x| x.0)
             .unwrap_or(&canonical)
             .to_string();
+        let doc_full_tok = store
+            .doc_est_tokens(&doc_path)
+            .unwrap_or(page_meta.est_tokens)
+            .max(page_meta.est_tokens);
+        self.touched_docs
+            .entry(doc_path.clone())
+            .and_modify(|v| *v = (*v).max(doc_full_tok))
+            .or_insert(doc_full_tok);
+        self.mounted_pages_ever
+            .entry(canonical.clone())
+            .or_insert_with(|| (doc_path.clone(), page_meta.est_tokens));
 
         self.resident.insert(
             canonical.clone(),
@@ -313,6 +346,9 @@ impl VirtualMemorySession {
         let page = self.resident.remove(page_addr)?;
         self.tick += 1;
         self.evictions += 1;
+        self.tokens_reclaimed_by_gc = self
+            .tokens_reclaimed_by_gc
+            .saturating_add(page.est_tokens as u64);
         let retained_ids: Vec<u32> = self
             .evidence
             .iter()
@@ -441,9 +477,32 @@ impl VirtualMemorySession {
         Some(g.clone())
     }
 
+    /// Compute `(touched_doc_tokens, doc_tokens_avoided)` honestly by clamping each document's
+    /// summed mounted pages to that document's full token count.
+    pub fn token_savings(&self) -> (u64, u64, u64) {
+        let mut per_doc_mounted: BTreeMap<&str, u64> = BTreeMap::new();
+        for (doc, tok) in self.mounted_pages_ever.values() {
+            *per_doc_mounted.entry(doc.as_str()).or_insert(0) += *tok as u64;
+        }
+        let mut touched_total = 0u64;
+        let mut avoided_total = 0u64;
+        for (doc, &full_tok) in &self.touched_docs {
+            let full = full_tok as u64;
+            touched_total = touched_total.saturating_add(full);
+            let mounted = per_doc_mounted
+                .get(doc.as_str())
+                .copied()
+                .unwrap_or(0)
+                .min(full);
+            avoided_total = avoided_total.saturating_add(full.saturating_sub(mounted));
+        }
+        (touched_total, avoided_total, self.tokens_reclaimed_by_gc)
+    }
+
     pub fn snapshot(&self) -> SessionSnapshot {
         let used = self.used_tokens();
         let util = (used as f64 / self.budget_tokens as f64) * 100.0;
+        let (touched_doc_tokens, doc_tokens_avoided, tokens_reclaimed_by_gc) = self.token_savings();
         SessionSnapshot {
             tick: self.tick,
             budget_tokens: self.budget_tokens,
@@ -452,6 +511,10 @@ impl VirtualMemorySession {
             page_faults: self.page_faults,
             page_hits: self.page_hits,
             evictions: self.evictions,
+            touched_doc_tokens,
+            unique_pages_mounted: self.mounted_pages_ever.len(),
+            doc_tokens_avoided,
+            tokens_reclaimed_by_gc,
             resident_pages: self
                 .resident
                 .values()
@@ -473,13 +536,16 @@ impl VirtualMemorySession {
     /// Render the structured working memory view for LLM prompts (MemR³ closed-loop state).
     pub fn render_prompt_state(&self) -> String {
         let mut s = String::new();
+        let (_, avoided, reclaimed) = self.token_savings();
         s.push_str(&format!(
-            "=== VIRTUAL MEMORY STATE (RAM: {} / {} tokens | faults={} hits={} evictions={}) ===\n",
+            "=== VIRTUAL MEMORY STATE (RAM: {} / {} tokens | faults={} hits={} evictions={} | avoided={}t gc_reclaimed={}t) ===\n",
             self.used_tokens(),
             self.budget_tokens,
             self.page_faults,
             self.page_hits,
-            self.evictions
+            self.evictions,
+            avoided,
+            reclaimed
         ));
 
         s.push_str("\n[EVIDENCE ATOMS]\n");

@@ -397,3 +397,59 @@ fn test_parallel_sharded_segments_no_dupes_export_and_compact() {
     let _ = fs::remove_dir_all(&store_dir);
     let _ = fs::remove_dir_all(&export_dir);
 }
+
+#[test]
+fn test_session_token_savings_telemetry_is_honest_and_clamped() {
+    let store_dir = temp_dir("savings");
+    let mut store = VmStore::open_or_create(&store_dir, 16, 32).unwrap();
+    let long_doc = format!(
+        "# Spec\n\n## Intro\n{}\n\n## Target\nShort key section.\n\n## Appendix\n{}\n",
+        "background context sentence ".repeat(60),
+        "appendix verbose table row ".repeat(80),
+    );
+    store
+        .upsert_document("spec.md", long_doc.as_bytes())
+        .unwrap();
+    let full_tok = store.doc_est_tokens("spec.md").unwrap() as u64;
+    let doc = store
+        .live_docs()
+        .into_iter()
+        .find(|d| d.path == "spec.md")
+        .unwrap()
+        .clone();
+    let target_page = doc.pages.iter().find(|p| p.title == "Target").unwrap();
+
+    let mut vm = VirtualMemorySession::new(4096);
+    vm.page_in(&store, &target_page.addr, false).unwrap();
+    let snap1 = vm.snapshot();
+    assert_eq!(snap1.touched_doc_tokens, full_tok);
+    assert_eq!(snap1.unique_pages_mounted, 1);
+    assert_eq!(
+        snap1.doc_tokens_avoided,
+        full_tok - target_page.est_tokens as u64
+    );
+    assert!(snap1.doc_tokens_avoided > 200);
+    assert_eq!(snap1.tokens_reclaimed_by_gc, 0);
+
+    // Evicting the page records GC reclaimed tokens accurately.
+    vm.evict(&target_page.addr, Some("done".into())).unwrap();
+    assert_eq!(
+        vm.snapshot().tokens_reclaimed_by_gc,
+        target_page.est_tokens as u64
+    );
+
+    // Mounting full document `#p0` clamps per-doc savings to 0 (no inflation from nested pages).
+    vm.page_in(&store, "spec.md#p0", false).unwrap();
+    let snap2 = vm.snapshot();
+    assert_eq!(snap2.doc_tokens_avoided, 0);
+    assert_eq!(snap2.touched_doc_tokens, full_tok);
+
+    // Reset clears telemetry cleanly.
+    vm.reset();
+    let snap3 = vm.snapshot();
+    assert_eq!(snap3.touched_doc_tokens, 0);
+    assert_eq!(snap3.doc_tokens_avoided, 0);
+    assert_eq!(snap3.tokens_reclaimed_by_gc, 0);
+
+    let _ = fs::remove_dir_all(&store_dir);
+}

@@ -1144,6 +1144,11 @@ impl VmStore {
         Some((seg, doc))
     }
 
+    /// Return the estimated token count of a live document (whole file), if present.
+    pub fn doc_est_tokens(&self, doc_path: &str) -> Option<u32> {
+        self.find_live_doc(doc_path).map(|(_, d)| d.est_tokens)
+    }
+
     /// Resolve a virtual address like `path/to/file.md#p3` (or bare `path/to/file.md` -> `#p0`).
     pub fn resolve_page(&self, page_addr: &str) -> Result<(&Segment, &DocEntry, &PageEntry)> {
         let (doc_part, pid) = if let Some((left, right)) = page_addr.rsplit_once("#p") {

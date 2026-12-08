@@ -262,6 +262,7 @@
   <div class="brand">
     <span>pagevm</span>
     <span class="brand-sub" id="hdr-store">inspector</span>
+    <span class="tag ok hidden" id="hdr-watch"></span>
   </div>
   <div class="hdr-right">
     <span class="status-msg" id="status-msg"></span>
@@ -297,6 +298,7 @@
     <div class="m-top"><span class="m-k">ram</span><span class="m-sub" id="st-ram-pct">0%</span></div>
     <div class="m-v" id="st-ram">—</div>
     <div class="meter"><div class="meter-fill" id="st-ram-bar" style="width:0%"></div></div>
+    <div class="m-sub" id="st-ram-saved"></div>
   </div>
 </section>
 
@@ -457,6 +459,14 @@ async function refreshAll() {
   document.getElementById('st-tokens').textContent = `${fmtTok(s.total_est_tokens)} tok`;
   document.getElementById('st-segs').textContent = s.segment_count;
   document.getElementById('st-tomb').textContent = `${s.tombstoned_docs} tomb`;
+  const wTag = document.getElementById('hdr-watch');
+  if (res.watch) {
+    wTag.classList.remove('hidden');
+    wTag.textContent = res.watch.sync_runs ? `watch · ${res.watch.sync_runs}` : 'watch';
+    wTag.title = `${res.watch.dir} (+${res.watch.files_added} ~${res.watch.files_updated} -${res.watch.files_pruned})`;
+  } else {
+    wTag.classList.add('hidden');
+  }
   renderSession(res.session);
 }
 
@@ -465,6 +475,16 @@ function renderSession(vm) {
   document.getElementById('st-ram').textContent = `${vm.used_tokens} / ${vm.budget_tokens}`;
   document.getElementById('st-ram-pct').textContent = `${pct.toFixed(0)}%`;
   document.getElementById('st-ram-bar').style.width = pct + '%';
+  const avoided = vm.doc_tokens_avoided || 0;
+  const reclaimed = vm.tokens_reclaimed_by_gc || 0;
+  const savedEl = document.getElementById('st-ram-saved');
+  if (avoided > 0 || reclaimed > 0) {
+    savedEl.textContent = `saved ${fmtTok(avoided + reclaimed)}t`;
+    savedEl.title = `selective paging: ${avoided}t · gc evicted: ${reclaimed}t`;
+  } else {
+    savedEl.textContent = '';
+    savedEl.title = '';
+  }
   document.getElementById('res-count').textContent = vm.resident_pages.length;
   document.getElementById('ev-count').textContent = vm.evicted_stubs.length;
   document.getElementById('evid-count').textContent = vm.evidence.length;
