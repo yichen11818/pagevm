@@ -860,7 +860,7 @@ impl VmStore {
         ctx_bytes: u32,
     ) -> HitLocation {
         let page = doc.deepest_page_at(rel_offset);
-        // Pick the closest preceding anchor (either enclosing page start or sparse 32-line anchor).
+        // Pick the closest preceding anchor (enclosing page start or sparse 16-line anchor).
         let (anchor_byte, anchor_line) = if !doc.line_anchors.is_empty() {
             let idx = doc
                 .line_anchors
@@ -876,23 +876,43 @@ impl VmStore {
         } else {
             (page.byte_start, page.line_start)
         };
-        let prefix = seg
+
+        let s_start = rel_offset.saturating_sub(ctx_bytes);
+        let s_end = (rel_offset + match_len + ctx_bytes).min(doc.byte_len);
+
+        // Guard against gigantic minified single-line files (>8 KiB between 16-line anchors).
+        const MAX_LINE_SCAN_BYTES: u32 = 8192;
+        let scan_start = if rel_offset.saturating_sub(anchor_byte) <= MAX_LINE_SCAN_BYTES {
+            anchor_byte
+        } else {
+            rel_offset.saturating_sub(MAX_LINE_SCAN_BYTES)
+        };
+
+        // Single combined BWT extraction covers both line/col counting AND UTF-8 snippet.
+        let ext_start = scan_start.min(s_start);
+        let ext_end = rel_offset.max(s_end);
+        let buf = seg
             .fm
-            .extract_range(doc.fm_start + anchor_byte, doc.fm_start + rel_offset);
+            .extract_range(doc.fm_start + ext_start, doc.fm_start + ext_end);
+
+        let p_lo = (scan_start - ext_start) as usize;
+        let p_hi = (rel_offset - ext_start) as usize;
+        let prefix = &buf[p_lo..p_hi.min(buf.len())];
         let nl_count = prefix.iter().filter(|&&b| b == b'\n').count() as u32;
         let line = anchor_line + nl_count;
         let last_nl = prefix.iter().rposition(|&b| b == b'\n');
         let col = match last_nl {
             Some(pos) => (prefix.len() - pos) as u32,
-            None => (prefix.len() + 1) as u32,
+            None => rel_offset - anchor_byte + 1,
         };
 
-        let s_start = rel_offset.saturating_sub(ctx_bytes);
-        let s_end = (rel_offset + match_len + ctx_bytes).min(doc.byte_len);
-        let raw_snip = seg
-            .fm
-            .extract_range(doc.fm_start + s_start, doc.fm_start + s_end);
-        let snippet = trim_to_valid_utf8_snippet(&raw_snip);
+        let snippet = if ctx_bytes == 0 && match_len == 0 {
+            String::new()
+        } else {
+            let sn_lo = (s_start - ext_start) as usize;
+            let sn_hi = (s_end - ext_start).min(buf.len() as u32) as usize;
+            trim_to_valid_utf8_snippet(&buf[sn_lo..sn_hi])
+        };
 
         HitLocation {
             doc_path: doc.path.clone(),
@@ -906,6 +926,57 @@ impl VmStore {
         }
     }
 
+    /// Single-pass segment-level FM-Index backward search returning `(raw_count, offsets_up_to_fetch)`.
+    #[inline]
+    fn seg_search(
+        seg: &Segment,
+        pat: &[u8],
+        case_insensitive: bool,
+        fetch: usize,
+    ) -> (u32, Vec<u32>) {
+        if case_insensitive {
+            seg.fm.locate_case_insensitive(pat, fetch)
+        } else {
+            let (lo, hi) = seg.fm.backward_search(pat);
+            let cnt = hi - lo;
+            let take = (cnt as usize).min(fetch);
+            let mut out = Vec::with_capacity(take);
+            for row in lo..lo + (take as u32) {
+                out.push(seg.fm.locate_row(row));
+            }
+            out.sort_unstable();
+            (cnt, out)
+        }
+    }
+
+    #[inline]
+    fn segment_has_tombstones(&self, seg_id: u64) -> bool {
+        !self.tombstone_set.is_empty() && self.tombstone_set.iter().any(|&(sid, _)| sid == seg_id)
+    }
+
+    #[inline]
+    fn live_page_count(&self) -> usize {
+        if self.tombstone_set.is_empty() {
+            self.segments
+                .iter()
+                .flat_map(|s| s.meta.docs.iter())
+                .map(|d| d.pages.len())
+                .sum()
+        } else {
+            self.segments
+                .iter()
+                .flat_map(|s| {
+                    let sid = s.meta.segment_id;
+                    s.meta
+                        .docs
+                        .iter()
+                        .filter(move |d| self.is_live(sid, d.doc_id))
+                })
+                .map(|d| d.pages.len())
+                .sum()
+        }
+    }
+
     /// Exact `O(|pattern|)` occurrence count across live documents.
     pub fn count(&self, pattern: &str, case_insensitive: bool) -> u32 {
         let pat = pattern.as_bytes();
@@ -914,32 +985,17 @@ impl VmStore {
         }
         let mut total = 0u32;
         for seg in &self.segments {
-            let seg_has_tombstones = self
-                .tombstone_set
-                .iter()
-                .any(|&(sid, _)| sid == seg.meta.segment_id);
-            if !case_insensitive && !seg_has_tombstones {
-                total = total.saturating_add(seg.fm.count(pat));
+            let has_tomb = self.segment_has_tombstones(seg.meta.segment_id);
+            if !has_tomb {
+                let (cnt, _) = Self::seg_search(seg, pat, case_insensitive, 0);
+                total = total.saturating_add(cnt);
             } else {
-                let (cnt, _) = if case_insensitive {
-                    seg.fm.locate_case_insensitive(pat, 0)
-                } else {
-                    (seg.fm.count(pat), Vec::new())
-                };
-                if !seg_has_tombstones {
-                    total = total.saturating_add(cnt);
-                } else {
-                    let offsets = if case_insensitive {
-                        seg.fm.locate_case_insensitive(pat, cnt as usize).1
-                    } else {
-                        seg.fm.locate(pat, cnt as usize)
-                    };
-                    for off in offsets {
-                        if let Some((di, _)) = seg.resolve_offset(off) {
-                            let d = &seg.meta.docs[di];
-                            if self.is_live(seg.meta.segment_id, d.doc_id) {
-                                total += 1;
-                            }
+                let (_, offsets) = Self::seg_search(seg, pat, case_insensitive, usize::MAX);
+                for off in offsets {
+                    if let Some((di, _)) = seg.resolve_offset(off) {
+                        let d = &seg.meta.docs[di];
+                        if self.is_live(seg.meta.segment_id, d.doc_id) {
+                            total += 1;
                         }
                     }
                 }
@@ -949,6 +1005,7 @@ impl VmStore {
     }
 
     /// Locate up to `limit` exact (or ASCII case-insensitive) occurrences with line/page metadata.
+    /// Executes a single backward search per segment instead of separate count + locate passes.
     pub fn locate(
         &self,
         pattern: &str,
@@ -960,44 +1017,45 @@ impl VmStore {
         if pat.is_empty() || limit == 0 {
             return (0, Vec::new());
         }
-        let total = self.count(pattern, case_insensitive);
+        let mut total = 0u32;
         let mut out = Vec::new();
         for seg in &self.segments {
-            if out.len() >= limit {
-                break;
-            }
-            let remaining = limit - out.len();
-            // Request slightly more if segment contains tombstones.
-            let seg_has_tomb = self
-                .tombstone_set
-                .iter()
-                .any(|&(sid, _)| sid == seg.meta.segment_id);
-            let fetch = if seg_has_tomb {
-                remaining * 4 + 32
-            } else {
-                remaining
-            };
-            let offsets = if case_insensitive {
-                seg.fm.locate_case_insensitive(pat, fetch).1
-            } else {
-                seg.fm.locate(pat, fetch)
-            };
-            for off in offsets {
-                if out.len() >= limit {
-                    break;
-                }
-                if let Some((di, rel)) = seg.resolve_offset(off) {
-                    let doc = &seg.meta.docs[di];
-                    if !self.is_live(seg.meta.segment_id, doc.doc_id) {
-                        continue;
+            let has_tomb = self.segment_has_tombstones(seg.meta.segment_id);
+            let remaining = limit.saturating_sub(out.len());
+            if !has_tomb {
+                let (cnt, offsets) = Self::seg_search(seg, pat, case_insensitive, remaining);
+                total = total.saturating_add(cnt);
+                for off in offsets {
+                    if let Some((di, rel)) = seg.resolve_offset(off) {
+                        let doc = &seg.meta.docs[di];
+                        out.push(Self::build_hit_location(
+                            seg,
+                            doc,
+                            rel,
+                            pat.len() as u32,
+                            ctx_bytes,
+                        ));
                     }
-                    out.push(Self::build_hit_location(
-                        seg,
-                        doc,
-                        rel,
-                        pat.len() as u32,
-                        ctx_bytes,
-                    ));
+                }
+            } else {
+                let (_, offsets) = Self::seg_search(seg, pat, case_insensitive, usize::MAX);
+                for off in offsets {
+                    if let Some((di, rel)) = seg.resolve_offset(off) {
+                        let doc = &seg.meta.docs[di];
+                        if !self.is_live(seg.meta.segment_id, doc.doc_id) {
+                            continue;
+                        }
+                        total += 1;
+                        if out.len() < limit {
+                            out.push(Self::build_hit_location(
+                                seg,
+                                doc,
+                                rel,
+                                pat.len() as u32,
+                                ctx_bytes,
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -1018,8 +1076,7 @@ impl VmStore {
         }
 
         let live_doc_count = self.manifest.docs.len().max(1) as f64;
-        let total_pages: usize = self.live_docs().iter().map(|d| d.pages.len()).sum();
-        let num_pages = total_pages.max(1) as f64;
+        let num_pages = self.live_page_count().max(1) as f64;
 
         struct Acc {
             seg_idx: usize,
@@ -1036,34 +1093,25 @@ impl VmStore {
 
         for (term, is_phrase, weight) in &terms {
             let pat = term.as_bytes();
-            let raw_cnt = self.count(term, case_insensitive);
-            if raw_cnt == 0 {
-                continue;
-            }
-            // Inverse corpus frequency (BM25-inspired).
-            let idf = ((num_pages + 1.0) / (raw_cnt as f64 + 1.0)).ln().max(0.25)
-                + (live_doc_count.ln().max(1.0) * 0.15);
-            let phrase_boost = if *is_phrase { 2.4 } else { 1.0 };
-            let len_boost = (term.chars().count() as f64).sqrt().clamp(1.0, 2.8);
-            let term_base = idf * phrase_boost * len_boost * weight;
+            let term_lower = if case_insensitive {
+                term.to_ascii_lowercase()
+            } else {
+                String::new()
+            };
 
             // Cap per-term hits so ultra-common tokens don't stall scoring.
+            // Single backward search per segment yields BOTH raw_cnt (for IDF) and sample offsets!
             let per_term_cap = 600usize;
             type PageKey = (u64, u32, u32);
             type PageTf = (usize, usize, u32, Vec<u32>);
             let mut per_page_tf: HashMap<PageKey, PageTf> = HashMap::new();
-
+            let mut raw_cnt = 0u32;
             let mut collected = 0usize;
+
             for (seg_idx, seg) in self.segments.iter().enumerate() {
-                if collected >= per_term_cap {
-                    break;
-                }
-                let take = per_term_cap - collected;
-                let offsets = if case_insensitive {
-                    seg.fm.locate_case_insensitive(pat, take).1
-                } else {
-                    seg.fm.locate(pat, take)
-                };
+                let take = per_term_cap.saturating_sub(collected);
+                let (seg_cnt, offsets) = Self::seg_search(seg, pat, case_insensitive, take);
+                raw_cnt = raw_cnt.saturating_add(seg_cnt);
                 for off in offsets {
                     if let Some((doc_idx, rel)) = seg.resolve_offset(off) {
                         let doc = &seg.meta.docs[doc_idx];
@@ -1083,6 +1131,15 @@ impl VmStore {
                     }
                 }
             }
+            if raw_cnt == 0 || per_page_tf.is_empty() {
+                continue;
+            }
+            // Inverse corpus frequency (BM25-inspired).
+            let idf = ((num_pages + 1.0) / (raw_cnt as f64 + 1.0)).ln().max(0.25)
+                + (live_doc_count.ln().max(1.0) * 0.15);
+            let phrase_boost = if *is_phrase { 2.4 } else { 1.0 };
+            let len_boost = (term.chars().count() as f64).sqrt().clamp(1.0, 2.8);
+            let term_base = idf * phrase_boost * len_boost * weight;
 
             for (key, (seg_idx, doc_idx, page_id, rels)) in per_page_tf {
                 let doc = &self.segments[seg_idx].meta.docs[doc_idx];
@@ -1095,13 +1152,8 @@ impl VmStore {
                 let tf_score = (tf * (k1 + 1.0)) / (tf + k1 * norm);
 
                 let title_hit = if case_insensitive {
-                    page.title
-                        .to_ascii_lowercase()
-                        .contains(&term.to_ascii_lowercase())
-                        || doc
-                            .path
-                            .to_ascii_lowercase()
-                            .contains(&term.to_ascii_lowercase())
+                    page.title.to_ascii_lowercase().contains(&term_lower)
+                        || doc.path.to_ascii_lowercase().contains(&term_lower)
                 } else {
                     page.title.contains(term.as_str()) || doc.path.contains(term.as_str())
                 };
@@ -1179,8 +1231,12 @@ impl VmStore {
                     90,
                 );
                 let mut sample_lines = vec![loc.line];
-                for &off in acc.sample_offsets.iter().skip(1).take(3) {
-                    let extra = Self::build_hit_location(seg, doc, off, 1, 0);
+                if let Some(&off) = acc
+                    .sample_offsets
+                    .iter()
+                    .find(|&&o| o.abs_diff(acc.first_rel_offset) > 80)
+                {
+                    let extra = Self::build_hit_location(seg, doc, off, 0, 0);
                     if !sample_lines.contains(&extra.line) {
                         sample_lines.push(extra.line);
                     }

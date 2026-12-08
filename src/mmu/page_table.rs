@@ -111,7 +111,7 @@ pub struct PageEntry {
     pub head_hint: String,
 }
 
-pub const LINE_ANCHOR_STRIDE: u32 = 32;
+pub const LINE_ANCHOR_STRIDE: u32 = 16;
 
 /// Document entry inside a `.pvm` segment.
 #[derive(Debug, Clone, Serialize, Deserialize)]

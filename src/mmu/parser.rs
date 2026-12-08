@@ -1,25 +1,33 @@
 use std::path::Path;
+use std::sync::OnceLock;
 
 use regex::Regex;
 
 use crate::mmu::page_table::{CrossRef, DocMetadata, PageEntry, PageKind, LINE_ANCHOR_STRIDE};
+
+macro_rules! static_re {
+    ($pat:expr) => {{
+        static RE: OnceLock<Regex> = OnceLock::new();
+        RE.get_or_init(|| Regex::new($pat).expect("valid static regex"))
+    }};
+}
 
 /// Soft threshold above which an unstructured leaf section is subdivided strictly
 /// on paragraph (`\n\n`) boundaries as child pages (never mid-sentence, parent remains intact).
 const MAX_LEAF_SECTION_BYTES: usize = 12 * 1024;
 const TARGET_PARA_GROUP_BYTES: usize = 4 * 1024;
 
-/// CJK-aware lightweight LLM token count estimator.
+/// CJK-aware lightweight LLM token count estimator (branch-lean UTF-8 byte scan).
 pub fn estimate_tokens(text: &str) -> u32 {
     if text.is_empty() {
         return 0;
     }
     let mut ascii_bytes = 0usize;
     let mut non_ascii_chars = 0usize;
-    for ch in text.chars() {
-        if ch.is_ascii() {
+    for &b in text.as_bytes() {
+        if b < 0x80 {
             ascii_bytes += 1;
-        } else {
+        } else if (b & 0b1100_0000) != 0b1000_0000 {
             non_ascii_chars += 1;
         }
     }
@@ -219,6 +227,39 @@ pub fn parse_document(doc_path: &str, raw_bytes: &[u8]) -> ParsedDoc {
     }
 }
 
+/// Push an unclosed structural page whose span will be finalized later via `finalize_page_span`,
+/// avoiding redundant O(sections * doc_bytes) provisional token scans.
+#[allow(clippy::too_many_arguments)]
+fn push_open_page(
+    doc_path: &str,
+    pages: &mut Vec<PageEntry>,
+    parent_id: u32,
+    kind: PageKind,
+    title: String,
+    depth: u8,
+    byte_start: usize,
+    line_start: u32,
+) -> u32 {
+    let local_id = pages.len() as u32;
+    pages.push(PageEntry {
+        local_id,
+        addr: format!("{doc_path}#p{local_id}"),
+        kind,
+        title,
+        depth,
+        parent: Some(parent_id),
+        children: Vec::new(),
+        byte_start: byte_start as u32,
+        byte_end: byte_start as u32,
+        line_start,
+        line_end: line_start,
+        est_tokens: 0,
+        head_hint: String::new(),
+    });
+    pages[parent_id as usize].children.push(local_id);
+    local_id
+}
+
 #[allow(clippy::too_many_arguments)]
 fn push_page(
     doc_path: &str,
@@ -330,8 +371,8 @@ fn parse_markdown(
     let mut headings: Vec<HeadingMark> = Vec::new();
     let mut in_fence: Option<char> = None;
 
-    let md_link_re = Regex::new(r"\[[^\]]+\]\(([^)#\s]+(?:#[^)\s]+)?)\)").unwrap();
-    let wiki_link_re = Regex::new(r"\[\[([^\]|]+)(?:\|[^\]]+)?\]\]").unwrap();
+    let md_link_re = static_re!(r"\[[^\]]+\]\(([^)#\s]+(?:#[^)\s]+)?)\)");
+    let wiki_link_re = static_re!(r"\[\[([^\]|]+)(?:\|[^\]]+)?\]\]");
 
     for (idx, l) in lines.iter().enumerate().skip(start_idx) {
         let raw_line = &text[l.start..l.end];
@@ -353,28 +394,32 @@ fn parse_markdown(
             continue;
         }
 
-        // Cross-references
-        for cap in md_link_re.captures_iter(raw_line) {
-            let target = cap[1].trim();
-            if !target.starts_with("http://")
-                && !target.starts_with("https://")
-                && !target.starts_with("mailto:")
-            {
+        // Cross-references (fast substring guard skips regex engine on plain prose lines)
+        if raw_line.contains("](") {
+            for cap in md_link_re.captures_iter(raw_line) {
+                let target = cap[1].trim();
+                if !target.starts_with("http://")
+                    && !target.starts_with("https://")
+                    && !target.starts_with("mailto:")
+                {
+                    refs.push(CrossRef {
+                        source_doc: doc_path.to_string(),
+                        source_line: l.line_no,
+                        target: target.to_string(),
+                        kind: "link".to_string(),
+                    });
+                }
+            }
+        }
+        if raw_line.contains("[[") {
+            for cap in wiki_link_re.captures_iter(raw_line) {
                 refs.push(CrossRef {
                     source_doc: doc_path.to_string(),
                     source_line: l.line_no,
-                    target: target.to_string(),
-                    kind: "link".to_string(),
+                    target: cap[1].trim().to_string(),
+                    kind: "wikilink".to_string(),
                 });
             }
-        }
-        for cap in wiki_link_re.captures_iter(raw_line) {
-            refs.push(CrossRef {
-                source_doc: doc_path.to_string(),
-                source_line: l.line_no,
-                target: cap[1].trim().to_string(),
-                kind: "wikilink".to_string(),
-            });
         }
 
         // ATX Heading (`# Title`)
@@ -443,7 +488,7 @@ fn parse_markdown(
         let depth = (stack.len() + 1).min(255) as u8;
         let b_start = lines[h.line_idx].start;
         let l_start = lines[h.line_idx].line_no;
-        let pid = push_page(
+        let pid = push_open_page(
             doc_path,
             pages,
             parent_id,
@@ -451,10 +496,7 @@ fn parse_markdown(
             h.title.clone(),
             depth,
             b_start,
-            doc_end_byte,
             l_start,
-            doc_end_line,
-            text,
         );
         stack.push((h.level, pid));
     }
@@ -492,25 +534,22 @@ fn parse_brace_code(
     refs: &mut Vec<CrossRef>,
 ) {
     let decl_re = match lang {
-        "rust" => Regex::new(
-            r"^(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:const\s+)?(fn|struct|enum|trait|impl|mod)\s+([A-Za-z0-9_<>:]+)",
-        )
-        .unwrap(),
-        "go" => Regex::new(r"^(func|type)\s+(?:\([^)]*\)\s*)?([A-Za-z0-9_]+)").unwrap(),
-        "typescript" | "javascript" => Regex::new(
-            r"^(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(function|class|interface|type|enum)\s+([A-Za-z0-9_$]+)",
-        )
-        .unwrap(),
-        _ => Regex::new(
-            r"^(?:public|private|protected|internal|static|final|abstract|virtual|inline|\s)*(class|struct|interface|enum|namespace)\s+([A-Za-z0-9_]+)",
-        )
-        .unwrap(),
+        "rust" => static_re!(
+            r"^(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:const\s+)?(fn|struct|enum|trait|impl|mod)\s+([A-Za-z0-9_<>:]+)"
+        ),
+        "go" => static_re!(r"^(func|type)\s+(?:\([^)]*\)\s*)?([A-Za-z0-9_]+)"),
+        "typescript" | "javascript" => static_re!(
+            r"^(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(function|class|interface|type|enum)\s+([A-Za-z0-9_$]+)"
+        ),
+        _ => static_re!(
+            r"^(?:public|private|protected|internal|static|final|abstract|virtual|inline|\s)*(class|struct|interface|enum|namespace)\s+([A-Za-z0-9_]+)"
+        ),
     };
     let import_re = match lang {
-        "rust" => Regex::new(r"^\s*(?:pub\s+)?use\s+([A-Za-z0-9_:]+)").unwrap(),
-        "typescript" | "javascript" => Regex::new(r#"from\s+["']([^"']+)["']"#).unwrap(),
-        "go" => Regex::new(r#"^\s*(?:import\s+)?"([^"]+)""#).unwrap(),
-        _ => Regex::new(r#"^\s*#include\s+[<"]([^>"]+)[>"]"#).unwrap(),
+        "rust" => static_re!(r"^\s*(?:pub\s+)?use\s+([A-Za-z0-9_:]+)"),
+        "typescript" | "javascript" => static_re!(r#"from\s+["']([^"']+)["']"#),
+        "go" => static_re!(r#"^\s*(?:import\s+)?"([^"]+)""#),
+        _ => static_re!(r#"^\s*#include\s+[<"]([^>"]+)[>"]"#),
     };
 
     let mut brace_depth: i32 = 0;
@@ -521,8 +560,15 @@ fn parse_brace_code(
         let raw = &text[l.start..l.end];
         let trimmed = raw.trim();
 
-        if let Some(cap) = import_re.captures(raw) {
-            if !in_block_comment {
+        let maybe_import = !in_block_comment
+            && match lang {
+                "rust" => trimmed.starts_with("use ") || trimmed.starts_with("pub use "),
+                "typescript" | "javascript" => raw.contains("from "),
+                "go" => trimmed.starts_with('"') || trimmed.starts_with("import \""),
+                _ => trimmed.starts_with("#include"),
+            };
+        if maybe_import {
+            if let Some(cap) = import_re.captures(raw) {
                 refs.push(CrossRef {
                     source_doc: doc_path.to_string(),
                     source_line: l.line_no,
@@ -553,7 +599,7 @@ fn parse_brace_code(
                 if is_block {
                     let parent_id = open_stack.last().map(|x| x.1).unwrap_or(0);
                     let depth = (open_stack.len() + 1).min(255) as u8;
-                    let pid = push_page(
+                    let pid = push_open_page(
                         doc_path,
                         pages,
                         parent_id,
@@ -561,10 +607,7 @@ fn parse_brace_code(
                         format!("{kw} {name}"),
                         depth,
                         l.start,
-                        l.end_with_nl,
                         l.line_no,
-                        l.line_no,
-                        text,
                     );
                     open_stack.push((depth_before, pid));
                 }
@@ -638,9 +681,8 @@ fn parse_python(
     pages: &mut Vec<PageEntry>,
     refs: &mut Vec<CrossRef>,
 ) {
-    let decl_re = Regex::new(r"^(?:async\s+)?(def|class)\s+([A-Za-z0-9_]+)").unwrap();
-    let imp_re =
-        Regex::new(r"^\s*(?:from\s+([A-Za-z0-9_.]+)\s+import|import\s+([A-Za-z0-9_.]+))").unwrap();
+    let decl_re = static_re!(r"^(?:async\s+)?(def|class)\s+([A-Za-z0-9_]+)");
+    let imp_re = static_re!(r"^\s*(?:from\s+([A-Za-z0-9_.]+)\s+import|import\s+([A-Za-z0-9_.]+))");
     let mut stack: Vec<(usize, u32)> = Vec::new(); // (indent_spaces, page_id)
 
     for (idx, l) in lines.iter().enumerate() {
@@ -665,40 +707,44 @@ fn parse_python(
             }
         }
 
-        if let Some(cap) = imp_re.captures(raw) {
-            let target = cap.get(1).or_else(|| cap.get(2)).unwrap().as_str();
-            refs.push(CrossRef {
-                source_doc: doc_path.to_string(),
-                source_line: l.line_no,
-                target: target.to_string(),
-                kind: "import".to_string(),
-            });
+        if trimmed.starts_with("import ") || trimmed.starts_with("from ") {
+            if let Some(cap) = imp_re.captures(raw) {
+                let target = cap.get(1).or_else(|| cap.get(2)).unwrap().as_str();
+                refs.push(CrossRef {
+                    source_doc: doc_path.to_string(),
+                    source_line: l.line_no,
+                    target: target.to_string(),
+                    kind: "import".to_string(),
+                });
+            }
         }
 
-        if let Some(cap) = decl_re.captures(trimmed) {
-            let kw = &cap[1];
-            let name = &cap[2];
-            let kind = if kw == "class" {
-                PageKind::Class
-            } else {
-                PageKind::Function
-            };
-            let parent_id = stack.last().map(|x| x.1).unwrap_or(0);
-            let depth = (stack.len() + 1).min(255) as u8;
-            let pid = push_page(
-                doc_path,
-                pages,
-                parent_id,
-                kind,
-                format!("{kw} {name}"),
-                depth,
-                l.start,
-                text.len(),
-                l.line_no,
-                lines.last().unwrap().line_no,
-                text,
-            );
-            stack.push((indent, pid));
+        if trimmed.starts_with("def ")
+            || trimmed.starts_with("class ")
+            || trimmed.starts_with("async def ")
+        {
+            if let Some(cap) = decl_re.captures(trimmed) {
+                let kw = &cap[1];
+                let name = &cap[2];
+                let kind = if kw == "class" {
+                    PageKind::Class
+                } else {
+                    PageKind::Function
+                };
+                let parent_id = stack.last().map(|x| x.1).unwrap_or(0);
+                let depth = (stack.len() + 1).min(255) as u8;
+                let pid = push_open_page(
+                    doc_path,
+                    pages,
+                    parent_id,
+                    kind,
+                    format!("{kw} {name}"),
+                    depth,
+                    l.start,
+                    l.line_no,
+                );
+                stack.push((indent, pid));
+            }
         }
     }
 
@@ -710,15 +756,18 @@ fn parse_python(
 }
 
 fn parse_ini_toml(doc_path: &str, text: &str, lines: &[LineSpan], pages: &mut Vec<PageEntry>) {
-    let sec_re = Regex::new(r"^\s*\[{1,2}([^\]\n]+)\]{1,2}\s*$").unwrap();
+    let sec_re = static_re!(r"^\s*\[{1,2}([^\]\n]+)\]{1,2}\s*$");
     let mut current: Option<u32> = None;
     for (idx, l) in lines.iter().enumerate() {
         let raw = &text[l.start..l.end];
+        if !raw.contains('[') {
+            continue;
+        }
         if let Some(cap) = sec_re.captures(raw) {
             if let Some(pid) = current.take() {
                 finalize_page_span(pages, pid, l.start, lines[idx - 1].line_no, text);
             }
-            let pid = push_page(
+            let pid = push_open_page(
                 doc_path,
                 pages,
                 0,
@@ -726,10 +775,7 @@ fn parse_ini_toml(doc_path: &str, text: &str, lines: &[LineSpan], pages: &mut Ve
                 format!("[{}]", cap[1].trim()),
                 1,
                 l.start,
-                text.len(),
                 l.line_no,
-                lines.last().unwrap().line_no,
-                text,
             );
             current = Some(pid);
         }
@@ -740,15 +786,18 @@ fn parse_ini_toml(doc_path: &str, text: &str, lines: &[LineSpan], pages: &mut Ve
 }
 
 fn parse_yaml(doc_path: &str, text: &str, lines: &[LineSpan], pages: &mut Vec<PageEntry>) {
-    let key_re = Regex::new(r"^([A-Za-z0-9_.-]+):(?:\s|$)").unwrap();
+    let key_re = static_re!(r"^([A-Za-z0-9_.-]+):(?:\s|$)");
     let mut current: Option<u32> = None;
     for (idx, l) in lines.iter().enumerate() {
         let raw = &text[l.start..l.end];
+        if raw.is_empty() || raw.starts_with(' ') || raw.starts_with('\t') || raw.starts_with('#') {
+            continue;
+        }
         if let Some(cap) = key_re.captures(raw) {
             if let Some(pid) = current.take() {
                 finalize_page_span(pages, pid, l.start, lines[idx - 1].line_no, text);
             }
-            let pid = push_page(
+            let pid = push_open_page(
                 doc_path,
                 pages,
                 0,
@@ -756,10 +805,7 @@ fn parse_yaml(doc_path: &str, text: &str, lines: &[LineSpan], pages: &mut Vec<Pa
                 cap[1].to_string(),
                 1,
                 l.start,
-                text.len(),
                 l.line_no,
-                lines.last().unwrap().line_no,
-                text,
             );
             current = Some(pid);
         }
@@ -776,12 +822,15 @@ fn parse_html(
     pages: &mut Vec<PageEntry>,
     refs: &mut Vec<CrossRef>,
 ) {
-    let h_re = Regex::new(r"(?i)<h([1-6])[^>]*>([^<]+)</h[1-6]>").unwrap();
-    let a_re = Regex::new(r#"(?i)href=["']([^"'#]+)["']"#).unwrap();
+    let h_re = static_re!(r"(?i)<h([1-6])[^>]*>([^<]+)</h[1-6]>");
+    let a_re = static_re!(r#"(?i)href=["']([^"'#]+)["']"#);
     let mut current: Option<u32> = None;
 
     for (idx, l) in lines.iter().enumerate() {
         let raw = &text[l.start..l.end];
+        if !raw.contains('<') && !raw.contains("href") && !raw.contains("HREF") {
+            continue;
+        }
         for cap in a_re.captures_iter(raw) {
             let t = cap[1].trim();
             if !t.starts_with("http://") && !t.starts_with("https://") {
@@ -804,7 +853,7 @@ fn parse_html(
                 );
             }
             let title = cap[2].trim().to_string();
-            let pid = push_page(
+            let pid = push_open_page(
                 doc_path,
                 pages,
                 0,
@@ -812,10 +861,7 @@ fn parse_html(
                 title,
                 1,
                 l.start,
-                text.len(),
                 l.line_no,
-                lines.last().unwrap().line_no,
-                text,
             );
             current = Some(pid);
         }
