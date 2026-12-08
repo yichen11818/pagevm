@@ -188,6 +188,8 @@ pub fn parse_document(doc_path: &str, raw_bytes: &[u8]) -> ParsedDoc {
         "python" => parse_python(doc_path, &text, &lines, &mut pages, &mut refs),
         "toml" | "ini" => parse_ini_toml(doc_path, &text, &lines, &mut pages),
         "yaml" => parse_yaml(doc_path, &text, &lines, &mut pages),
+        "json" => parse_json(doc_path, &text, &lines, &mut pages),
+        "sql" => parse_sql(doc_path, &text, &lines, &mut pages),
         "html" => parse_html(doc_path, &text, &lines, &mut pages, &mut refs),
         _ => {}
     }
@@ -539,7 +541,7 @@ fn parse_brace_code(
         ),
         "go" => static_re!(r"^(func|type)\s+(?:\([^)]*\)\s*)?([A-Za-z0-9_]+)"),
         "typescript" | "javascript" => static_re!(
-            r"^(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(function|class|interface|type|enum)\s+([A-Za-z0-9_$]+)"
+            r"^(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(?:(function|class|interface|type|enum)\s+([A-Za-z0-9_$]+)|(const|let)\s+([A-Za-z0-9_$]+)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z0-9_$]+)\s*(?::[^=]+)?=>\s*\{)"
         ),
         _ => static_re!(
             r"^(?:public|private|protected|internal|static|final|abstract|virtual|inline|\s)*(class|struct|interface|enum|namespace)\s+([A-Za-z0-9_]+)"
@@ -581,8 +583,13 @@ fn parse_brace_code(
         let depth_before = brace_depth;
         if !in_block_comment && brace_depth <= 1 {
             if let Some(cap) = decl_re.captures(trimmed) {
-                let kw = &cap[1];
-                let name = &cap[2];
+                let (kw, name) = if let (Some(k), Some(n)) = (cap.get(1), cap.get(2)) {
+                    (k.as_str(), n.as_str())
+                } else if let (Some(_), Some(n)) = (cap.get(3), cap.get(4)) {
+                    ("fn", n.as_str())
+                } else {
+                    continue;
+                };
                 let kind = match kw {
                     "fn" | "func" | "function" => PageKind::Function,
                     "struct" => PageKind::Struct,
@@ -808,6 +815,119 @@ fn parse_yaml(doc_path: &str, text: &str, lines: &[LineSpan], pages: &mut Vec<Pa
                 l.line_no,
             );
             current = Some(pid);
+        }
+    }
+    if let Some(pid) = current {
+        finalize_page_span(pages, pid, text.len(), lines.last().unwrap().line_no, text);
+    }
+}
+
+fn parse_json(doc_path: &str, text: &str, lines: &[LineSpan], pages: &mut Vec<PageEntry>) {
+    // Skip minified single-line JSON files.
+    if lines.len() <= 2 {
+        return;
+    }
+    let key_re = static_re!(r#"^\s{1,4}"([^"\\]{1,80})"\s*:"#);
+    let mut brace_depth: i32 = 0;
+    let mut current: Option<u32> = None;
+
+    for (idx, l) in lines.iter().enumerate() {
+        let raw = &text[l.start..l.end];
+        if brace_depth == 1 && raw.contains(':') {
+            if let Some(cap) = key_re.captures(raw) {
+                if let Some(pid) = current.take() {
+                    finalize_page_span(pages, pid, l.start, lines[idx - 1].line_no, text);
+                }
+                let pid = push_open_page(
+                    doc_path,
+                    pages,
+                    0,
+                    PageKind::ConfigSection,
+                    format!("\"{}\"", &cap[1]),
+                    1,
+                    l.start,
+                    l.line_no,
+                );
+                current = Some(pid);
+                if pages.len() > 256 {
+                    // Cap huge translation/data maps to keep page tables compact.
+                    break;
+                }
+            }
+        }
+        let bytes = raw.as_bytes();
+        let mut i = 0usize;
+        let mut in_str = false;
+        while i < bytes.len() {
+            if in_str {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    in_str = false;
+                }
+            } else {
+                match bytes[i] {
+                    b'"' => in_str = true,
+                    b'{' => brace_depth += 1,
+                    b'}' => {
+                        brace_depth = (brace_depth - 1).max(0);
+                        if brace_depth == 0 {
+                            if let Some(pid) = current.take() {
+                                finalize_page_span(
+                                    pages,
+                                    pid,
+                                    l.start,
+                                    lines[idx.saturating_sub(1)].line_no,
+                                    text,
+                                );
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            i += 1;
+        }
+    }
+    if let Some(pid) = current {
+        finalize_page_span(pages, pid, text.len(), lines.last().unwrap().line_no, text);
+    }
+}
+
+fn parse_sql(doc_path: &str, text: &str, lines: &[LineSpan], pages: &mut Vec<PageEntry>) {
+    let ddl_re = static_re!(
+        r"(?i)^\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:TEMP(?:ORARY)?\s+)?(?:UNIQUE\s+)?(?:MATERIALIZED\s+)?(TABLE|VIEW|INDEX|FUNCTION|PROCEDURE|TRIGGER|TYPE|SCHEMA)\s+(?:IF\s+NOT\s+EXISTS\s+)?([A-Za-z0-9_.\x60\x22]+)"
+    );
+    let mut current: Option<u32> = None;
+    for (idx, l) in lines.iter().enumerate() {
+        let raw = &text[l.start..l.end];
+        let trimmed = raw.trim_start();
+        if trimmed.len() >= 10 && trimmed[..6].eq_ignore_ascii_case("create") {
+            if let Some(cap) = ddl_re.captures(raw) {
+                if let Some(pid) = current.take() {
+                    finalize_page_span(pages, pid, l.start, lines[idx - 1].line_no, text);
+                }
+                let kind_kw = cap[1].to_ascii_uppercase();
+                let name = cap[2].trim_matches(|c| c == '"' || c == '`');
+                let pkind = match kind_kw.as_str() {
+                    "FUNCTION" | "PROCEDURE" | "TRIGGER" => PageKind::Function,
+                    "TABLE" | "VIEW" | "TYPE" => PageKind::Struct,
+                    _ => PageKind::ConfigSection,
+                };
+                let pid = push_open_page(
+                    doc_path,
+                    pages,
+                    0,
+                    pkind,
+                    format!("{kind_kw} {name}"),
+                    1,
+                    l.start,
+                    l.line_no,
+                );
+                current = Some(pid);
+            }
         }
     }
     if let Some(pid) = current {

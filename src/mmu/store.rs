@@ -1182,7 +1182,131 @@ impl VmStore {
             }
         }
 
-        // Also reward title/path-only matches if a term appears in heading metadata directly.
+        // Also include direct document path / filename hits so queries like `rate_limiter`
+        // surface the file even when the filename stem doesn't appear inside the file body.
+        for (seg_idx, seg) in self.segments.iter().enumerate() {
+            let sid = seg.meta.segment_id;
+            for (doc_idx, doc) in seg.meta.docs.iter().enumerate() {
+                if !self.is_live(sid, doc.doc_id) {
+                    continue;
+                }
+                let path_cmp = if case_insensitive {
+                    doc.path.to_ascii_lowercase()
+                } else {
+                    doc.path.clone()
+                };
+                let mut matched_path_terms = Vec::new();
+                for (term, _, weight) in &terms {
+                    if term.len() < 3 {
+                        continue;
+                    }
+                    let needle = if case_insensitive {
+                        term.to_ascii_lowercase()
+                    } else {
+                        term.clone()
+                    };
+                    if path_cmp.contains(&needle) {
+                        matched_path_terms.push((term.clone(), *weight));
+                    }
+                }
+                if !matched_path_terms.is_empty() {
+                    let key = (sid, doc.doc_id, 0u32);
+                    let acc = scores.entry(key).or_insert_with(|| Acc {
+                        seg_idx,
+                        doc_idx,
+                        page_id: 0,
+                        score: 0.0,
+                        matched_terms: HashSet::new(),
+                        total_hits: 0,
+                        first_rel_offset: 0,
+                        first_match_len: 0,
+                        sample_offsets: Vec::new(),
+                    });
+                    for (t, w) in matched_path_terms {
+                        if acc.matched_terms.insert(t) {
+                            acc.score += 2.2 * w;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Parent-section multi-term aggregation: when sibling child pages together cover
+        // strictly more query terms than any single child, promote their parent section
+        // (capped at 4096 est. tokens so huge document roots don't crowd out focused sections).
+        if terms.len() >= 2 {
+            type ParentKey = (u64, u32, u32);
+            struct ParentAgg {
+                seg_idx: usize,
+                doc_idx: usize,
+                parent_id: u32,
+                sum_score: f64,
+                total_hits: u32,
+                max_child_terms: usize,
+                union_terms: HashSet<String>,
+                first_rel_offset: u32,
+                first_match_len: u32,
+            }
+            let mut parent_aggs: HashMap<ParentKey, ParentAgg> = HashMap::new();
+            for acc in scores.values() {
+                let seg = &self.segments[acc.seg_idx];
+                let doc = &seg.meta.docs[acc.doc_idx];
+                let page = &doc.pages[acc.page_id as usize];
+                let Some(pid) = page.parent else {
+                    continue;
+                };
+                let parent_page = &doc.pages[pid as usize];
+                if parent_page.est_tokens > 4096 {
+                    continue;
+                }
+                let pkey = (seg.meta.segment_id, doc.doc_id, pid);
+                let pa = parent_aggs.entry(pkey).or_insert_with(|| ParentAgg {
+                    seg_idx: acc.seg_idx,
+                    doc_idx: acc.doc_idx,
+                    parent_id: pid,
+                    sum_score: 0.0,
+                    total_hits: 0,
+                    max_child_terms: 0,
+                    union_terms: HashSet::new(),
+                    first_rel_offset: acc.first_rel_offset,
+                    first_match_len: acc.first_match_len,
+                });
+                pa.sum_score += acc.score;
+                pa.total_hits += acc.total_hits;
+                pa.max_child_terms = pa.max_child_terms.max(acc.matched_terms.len());
+                for t in &acc.matched_terms {
+                    pa.union_terms.insert(t.clone());
+                }
+                if acc.first_rel_offset < pa.first_rel_offset {
+                    pa.first_rel_offset = acc.first_rel_offset;
+                    pa.first_match_len = acc.first_match_len;
+                }
+            }
+            for (pkey, pa) in parent_aggs {
+                if pa.union_terms.len() > pa.max_child_terms {
+                    let rolled_score = pa.sum_score * 0.72;
+                    let entry = scores.entry(pkey).or_insert_with(|| Acc {
+                        seg_idx: pa.seg_idx,
+                        doc_idx: pa.doc_idx,
+                        page_id: pa.parent_id,
+                        score: 0.0,
+                        matched_terms: HashSet::new(),
+                        total_hits: 0,
+                        first_rel_offset: pa.first_rel_offset,
+                        first_match_len: pa.first_match_len,
+                        sample_offsets: Vec::new(),
+                    });
+                    if rolled_score > entry.score {
+                        entry.score = rolled_score;
+                    }
+                    entry.total_hits = entry.total_hits.max(pa.total_hits);
+                    for t in pa.union_terms {
+                        entry.matched_terms.insert(t);
+                    }
+                }
+            }
+        }
+
         let total_query_terms = terms.len().max(1) as f64;
 
         let mut ranked: Vec<Acc> = scores.into_values().collect();
@@ -1658,13 +1782,22 @@ pub fn extract_query_terms(query: &str) -> Vec<(String, bool, f64)> {
             if seen.insert(lower) {
                 out.push((tok.clone(), has_code_punct, weight));
             }
-            // Also emit sub-tokens for snake_case / path::segments with lower weight.
+            // Also emit sub-tokens for snake_case / path::segments and CamelCase identifiers.
             if has_code_punct {
                 for part in tok.split(['_', ':', '-', '.']) {
                     if part.len() >= 3 {
                         let pl = part.to_ascii_lowercase();
                         if !is_stopword(&pl) && seen.insert(pl) {
                             out.push((part.to_string(), false, 0.55));
+                        }
+                    }
+                }
+            } else {
+                for part in split_camel_case(&tok) {
+                    if part.len() >= 3 {
+                        let pl = part.to_ascii_lowercase();
+                        if !is_stopword(&pl) && seen.insert(pl) {
+                            out.push((part, false, 0.55));
                         }
                     }
                 }
@@ -1746,6 +1879,41 @@ pub fn extract_query_terms(query: &str) -> Vec<(String, bool, f64)> {
     }
     out.truncate(24);
     out
+}
+
+/// Split `CamelCase` / `PascalCase` / `HTTPServer` identifiers into component words.
+fn split_camel_case(tok: &str) -> Vec<String> {
+    let bytes = tok.as_bytes();
+    if bytes.len() < 4
+        || !bytes.iter().any(|b| b.is_ascii_lowercase())
+        || !bytes.iter().any(|b| b.is_ascii_uppercase())
+    {
+        return Vec::new();
+    }
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    for i in 1..bytes.len() {
+        let prev = bytes[i - 1];
+        let cur = bytes[i];
+        let next_lower = bytes.get(i + 1).is_some_and(|b| b.is_ascii_lowercase());
+        let boundary = (prev.is_ascii_lowercase() && cur.is_ascii_uppercase())
+            || (prev.is_ascii_uppercase() && cur.is_ascii_uppercase() && next_lower)
+            || (prev.is_ascii_alphabetic() && cur.is_ascii_digit());
+        if boundary {
+            if i > start {
+                parts.push(tok[start..i].to_string());
+            }
+            start = i;
+        }
+    }
+    if start < bytes.len() {
+        parts.push(tok[start..].to_string());
+    }
+    if parts.len() <= 1 {
+        Vec::new()
+    } else {
+        parts
+    }
 }
 
 /// Extract longest safe top-level literal substring from a regex for FM-Index pre-filtering.

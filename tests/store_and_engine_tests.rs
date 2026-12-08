@@ -257,3 +257,64 @@ fn test_corrupt_pvm_crc_detected() {
 
     let _ = fs::remove_dir_all(&store_dir);
 }
+
+#[test]
+fn test_json_sql_ts_parsers_camelcase_and_parent_rollup() {
+    let store_dir = temp_dir("parsers_search");
+    let mut store = VmStore::open_or_create(&store_dir, 16, 32).unwrap();
+
+    let pkg_json = "{\n  \"name\": \"demo\",\n  \"scripts\": {\n    \"build\": \"vite build\"\n  },\n  \"dependencies\": {\n    \"react\": \"^19.0.0\"\n  }\n}\n";
+    let schema_sql = "CREATE TABLE IF NOT EXISTS users (\n  id BIGINT PRIMARY KEY\n);\n\nCREATE OR REPLACE VIEW active_users AS\n  SELECT id FROM users;\n";
+    let api_ts = "export const fetchQuota = async (id: string) => {\n  return id;\n};\n\nexport class RateLimiterService {\n  check() { return true; }\n}\n";
+    let guide_md = "# Gateway Guide\n\n## Token Signing\nUses Ed25519 asymmetric signatures.\n\n## Replay Protection\nRevokes family_id chain within 500ms.\n";
+
+    store
+        .upsert_document("package.json", pkg_json.as_bytes())
+        .unwrap();
+    store
+        .upsert_document("db/schema.sql", schema_sql.as_bytes())
+        .unwrap();
+    store
+        .upsert_document("web/rate_client.ts", api_ts.as_bytes())
+        .unwrap();
+    store
+        .upsert_document("guide.md", guide_md.as_bytes())
+        .unwrap();
+
+    let docs = store.live_docs();
+    let json_doc = docs.iter().find(|d| d.path == "package.json").unwrap();
+    assert!(json_doc.pages.iter().any(|p| p.title == "\"scripts\""));
+    assert!(json_doc.pages.iter().any(|p| p.title == "\"dependencies\""));
+
+    let sql_doc = docs.iter().find(|d| d.path == "db/schema.sql").unwrap();
+    assert!(sql_doc.pages.iter().any(|p| p.title == "TABLE users"));
+    assert!(sql_doc.pages.iter().any(|p| p.title == "VIEW active_users"));
+
+    let ts_doc = docs
+        .iter()
+        .find(|d| d.path == "web/rate_client.ts")
+        .unwrap();
+    assert!(ts_doc.pages.iter().any(|p| p.title == "fn fetchQuota"));
+    assert!(ts_doc
+        .pages
+        .iter()
+        .any(|p| p.title == "class RateLimiterService"));
+
+    let terms = pagevm::mmu::store::extract_query_terms("RateLimiterService");
+    assert!(terms.iter().any(|(t, _, _)| t == "Rate"));
+    assert!(terms.iter().any(|(t, _, _)| t == "Limiter"));
+    assert!(terms.iter().any(|(t, _, _)| t == "Service"));
+
+    let path_hits = store.search_pages("rate_client", true, 5);
+    assert!(path_hits.iter().any(|h| h.doc_path == "web/rate_client.ts"));
+
+    let rollup_hits = store.search_pages("Ed25519 family_id", true, 5);
+    assert!(
+        rollup_hits
+            .iter()
+            .any(|h| h.page_addr == "guide.md#p1" && h.matched_terms.len() >= 2),
+        "expected parent section guide.md#p1 to aggregate sibling hits: {rollup_hits:?}"
+    );
+
+    let _ = fs::remove_dir_all(&store_dir);
+}
