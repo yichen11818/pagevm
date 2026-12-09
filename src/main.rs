@@ -160,6 +160,9 @@ enum Commands {
         /// Maximum results to return.
         #[arg(short = 'n', long, default_value_t = 10)]
         limit: usize,
+        /// Optional substring filter on document relative path (e.g. `src/` or `.md`).
+        #[arg(long)]
+        path: Option<String>,
     },
     /// Losslessly reconstruct a page (`doc#pN`), line range (`--lines 10-50`), or whole doc straight from the BWT.
     Read {
@@ -574,6 +577,7 @@ fn run(cli: Cli) -> Result<()> {
             next,
             ignore_case,
             limit,
+            path,
         } => {
             let store = VmStore::open_with_options(&cli.store, open_opts)?;
             let t0 = Instant::now();
@@ -624,7 +628,8 @@ fn run(cli: Cli) -> Result<()> {
                     }
                 }
             } else if exact {
-                let (total, hits) = store.locate(&query, ignore_case, limit, 80);
+                let (total, hits) =
+                    store.locate_filtered(&query, ignore_case, limit, 80, path.as_deref());
                 let us = t0.elapsed().as_micros();
                 if cli.json {
                     println!(
@@ -654,7 +659,7 @@ fn run(cli: Cli) -> Result<()> {
             } else {
                 let ci = true; // Structural multi-term search is case-insensitive by default.
                 let _ = ignore_case;
-                let hits = store.search_pages(&query, ci, limit);
+                let hits = store.search_pages_filtered(&query, ci, limit, path.as_deref());
                 let us = t0.elapsed().as_micros();
                 if cli.json {
                     println!(

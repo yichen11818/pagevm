@@ -228,10 +228,9 @@ fn test_memr3_pager_gc_quote_verification_rlm_and_mcp() {
     )
     .unwrap();
     assert_eq!(call["result"]["isError"], false);
-    assert!(call["result"]["content"][0]["text"]
-        .as_str()
-        .unwrap()
-        .contains("\"verified\": true"));
+    let verified_payload: serde_json::Value =
+        serde_json::from_str(call["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(verified_payload["verified"], true);
 
     let _ = fs::remove_dir_all(&store_dir);
 }
@@ -1182,4 +1181,115 @@ fn test_docx_zero_dep_zip_heading_table_extraction_and_index() {
     let _ = fs::remove_dir_all(&src);
     let _ = fs::remove_dir_all(&store_dir);
     let _ = fs::remove_dir_all(&export_dir);
+}
+
+#[test]
+fn test_v07_lazy_tree_pagination_path_filter_stems_cjk_and_default_dir_skip() {
+    let src = temp_dir("v07_src");
+    let store_dir = temp_dir("v07_store");
+
+    // Create default-ignored directories WITHOUT any .gitignore present.
+    fs::create_dir_all(src.join("node_modules/pkg")).unwrap();
+    fs::create_dir_all(src.join("target/debug")).unwrap();
+    fs::create_dir_all(src.join("src")).unwrap();
+    fs::create_dir_all(src.join("docs")).unwrap();
+    fs::write(
+        src.join("node_modules/pkg/index.js"),
+        "export const IGNORED_NODE_MOD = 1;\n",
+    )
+    .unwrap();
+    fs::write(src.join("target/debug/junk.txt"), "IGNORED_TARGET_DIR\n").unwrap();
+
+    fs::write(
+        src.join("src/loader.rs"),
+        "pub fn load_lazy_page() -> bool { true }\npub fn retry_fetch() -> bool { true }\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("docs/guide_cn.md"),
+        "# 架构说明\n\n## 代码块截断修复\n针对多服务器配置与代码块截断问题，采用原生结构页表懒加载。\n",
+    )
+    .unwrap();
+    // Add 70 extra docs across 2 PVM1 v5 metadata blocks (META_BLOCK_DOCS = 64).
+    for i in 0..70 {
+        fs::write(
+            src.join(format!("docs/note_{i:03}.md")),
+            format!("# Note {i}\nBody content for note {i}.\n"),
+        )
+        .unwrap();
+    }
+
+    let mut store = VmStore::open_or_create(&store_dir, 32, 64).unwrap();
+    let rep = store.index_path(&src, &IndexOptions::default()).unwrap();
+    assert_eq!(rep.added, 72, "node_modules and target must be skipped");
+    assert_eq!(store.count("IGNORED_NODE_MOD", false), 0);
+    assert_eq!(store.count("IGNORED_TARGET_DIR", false), 0);
+    drop(store);
+
+    // Reopen with lazy mmap and test paginated vm_tree inflates only the needed block(s).
+    let mut mmap_store = VmStore::open_with_options(
+        &store_dir,
+        pagevm::mmu::OpenOptions {
+            mmap: true,
+            verify_crc: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(mmap_store.loaded_meta_blocks(), (0, 2));
+
+    let mut session = VirtualMemorySession::new(4096);
+    let tree_resp = handle_jsonrpc_message(
+        &mut mmap_store,
+        &mut session,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "vm_tree", "arguments": { "limit": 10, "offset": 0 } }
+        }),
+    )
+    .unwrap();
+    let tree_text = tree_resp["result"]["content"][0]["text"].as_str().unwrap();
+    // Compact JSON (no pretty newlines) keeps MCP payloads lean.
+    assert!(!tree_text.contains('\n'));
+    let tree_val: serde_json::Value = serde_json::from_str(tree_text).unwrap();
+    assert_eq!(tree_val["total_docs"].as_u64(), Some(72));
+    assert_eq!(tree_val["returned_docs"].as_u64(), Some(10));
+    assert_eq!(tree_val["truncated"].as_bool(), Some(true));
+    assert_eq!(tree_val["next_offset"].as_u64(), Some(10));
+    assert_eq!(
+        mmap_store.loaded_meta_blocks().0,
+        1,
+        "paginated vm_tree should only inflate the single metadata block containing docs 0..10"
+    );
+
+    // English stem fallback: "loading" -> "load", "retries" -> "retry".
+    let stem_hits = mmap_store.search_pages_filtered("loading retries", true, 5, Some("src/"));
+    assert!(
+        stem_hits.iter().any(|h| h.doc_path == "src/loader.rs"),
+        "expected stem fallback to hit src/loader.rs, got {stem_hits:?}"
+    );
+    // Scoped path_filter must exclude docs/.
+    assert!(stem_hits.iter().all(|h| h.doc_path.contains("src/")));
+
+    // Scoped locate_filtered.
+    let (loc_total, loc_hits) =
+        mmap_store.locate_filtered("Note", false, 5, 32, Some("docs/note_005"));
+    assert_eq!(loc_total, 1);
+    assert_eq!(loc_hits[0].doc_path, "docs/note_005.md");
+
+    // CJK particle splitting: natural Chinese query hits docs/guide_cn.md without particle-bridge noise.
+    let cjk_terms = pagevm::mmu::store::extract_query_terms("代码块的截断是怎么修的");
+    assert!(cjk_terms.iter().any(|(t, _, _)| t == "代码块"));
+    assert!(cjk_terms.iter().any(|(t, _, _)| t == "截断"));
+    assert!(!cjk_terms.iter().any(|(t, _, _)| t.contains('的')));
+    let cjk_hits = mmap_store.search_pages_filtered("代码块的截断是怎么修的", true, 5, None);
+    assert!(
+        cjk_hits.iter().any(|h| h.doc_path == "docs/guide_cn.md"),
+        "expected CJK clause query to hit docs/guide_cn.md, got {cjk_hits:?}"
+    );
+
+    drop(mmap_store);
+    let _ = fs::remove_dir_all(&src);
+    let _ = fs::remove_dir_all(&store_dir);
 }

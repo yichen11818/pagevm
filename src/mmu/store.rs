@@ -830,12 +830,41 @@ impl VmStore {
                 .unwrap_or_else(|| "document".to_string());
             candidates.push((name, source.to_path_buf()));
         } else if !matches!(store_filter, StoreFilter::SkipAll) {
+            let respect_gitignore = opts.respect_gitignore;
             let mut wb = WalkBuilder::new(source);
             wb.hidden(true)
                 .require_git(false)
-                .git_ignore(opts.respect_gitignore)
-                .git_global(opts.respect_gitignore)
-                .git_exclude(opts.respect_gitignore);
+                .git_ignore(respect_gitignore)
+                .git_global(respect_gitignore)
+                .git_exclude(respect_gitignore)
+                .filter_entry(move |e| {
+                    if e.depth() == 0 {
+                        return true;
+                    }
+                    let is_dir = e.file_type().is_some_and(|ft| ft.is_dir());
+                    if !is_dir {
+                        return true;
+                    }
+                    let name = e.file_name().to_string_lossy();
+                    if matches!(name.as_ref(), ".git" | ".pagevm") {
+                        return false;
+                    }
+                    if respect_gitignore
+                        && matches!(
+                            name.as_ref(),
+                            "node_modules"
+                                | "target"
+                                | ".venv"
+                                | "venv"
+                                | "__pycache__"
+                                | ".next"
+                                | ".nuxt"
+                        )
+                    {
+                        return false;
+                    }
+                    true
+                });
             for entry in wb.build().flatten() {
                 let path = entry.path();
                 let is_file = match entry.file_type() {
@@ -1291,6 +1320,35 @@ impl VmStore {
         }
         out.sort_by(|a, b| a.path.cmp(&b.path));
         out
+    }
+
+    /// Lazily return `(total_matching_docs, docs_slice)` filtered by an optional path substring
+    /// and paginated with `(offset, limit)`. On `PVM1` v5 stores, inflates ONLY the metadata
+    /// blocks owning the returned slice instead of preloading the whole corpus.
+    pub fn live_docs_page(
+        &self,
+        path_filter: &str,
+        offset: usize,
+        limit: usize,
+    ) -> (usize, Vec<&DocEntry>) {
+        let seg_by_id: HashMap<u64, &Segment> =
+            self.segments.iter().map(|s| (s.segment_id(), s)).collect();
+        let mut total = 0usize;
+        let mut out = Vec::with_capacity(limit.min(self.manifest.docs.len()));
+        for (path, mref) in &self.manifest.docs {
+            if !path_filter.is_empty() && !path.contains(path_filter) {
+                continue;
+            }
+            if total >= offset && out.len() < limit {
+                if let Some(seg) = seg_by_id.get(&mref.segment_id) {
+                    if let Some(doc) = seg.doc(mref.doc_id as usize) {
+                        out.push(doc);
+                    }
+                }
+            }
+            total += 1;
+        }
+        (total, out)
     }
 
     /// Return `(inflated_meta_blocks, total_meta_blocks)` summed across all segments.
@@ -1749,7 +1807,20 @@ impl VmStore {
         limit: usize,
         ctx_bytes: u32,
     ) -> (u32, Vec<HitLocation>) {
+        self.locate_filtered(pattern, case_insensitive, limit, ctx_bytes, None)
+    }
+
+    /// Same as [`Self::locate`], optionally scoped to documents whose relative path contains `path_filter`.
+    pub fn locate_filtered(
+        &self,
+        pattern: &str,
+        case_insensitive: bool,
+        limit: usize,
+        ctx_bytes: u32,
+        path_filter: Option<&str>,
+    ) -> (u32, Vec<HitLocation>) {
         let pat = pattern.as_bytes();
+        let pf = path_filter.map(str::trim).filter(|s| !s.is_empty());
         if pat.is_empty() || limit == 0 {
             return (0, Vec::new());
         }
@@ -1759,7 +1830,7 @@ impl VmStore {
             let sid = seg.segment_id();
             let has_tomb = self.segment_has_tombstones(sid);
             let remaining = limit.saturating_sub(out.len());
-            if !has_tomb {
+            if !has_tomb && pf.is_none() {
                 let (cnt, offsets) = Self::seg_search(seg, pat, case_insensitive, remaining);
                 total = total.saturating_add(cnt);
                 for off in offsets {
@@ -1782,9 +1853,14 @@ impl VmStore {
                         if !self.is_live(sid, di as u32) {
                             continue;
                         }
-                        total += 1;
-                        if out.len() < limit {
-                            if let Some(doc) = seg.doc(di) {
+                        if let Some(doc) = seg.doc(di) {
+                            if let Some(f) = pf {
+                                if !doc.path.contains(f) {
+                                    continue;
+                                }
+                            }
+                            total += 1;
+                            if out.len() < limit {
                                 out.push(Self::build_hit_location(
                                     seg,
                                     doc,
@@ -1809,7 +1885,19 @@ impl VmStore {
         case_insensitive: bool,
         limit: usize,
     ) -> Vec<PageSearchHit> {
+        self.search_pages_filtered(query, case_insensitive, limit, None)
+    }
+
+    /// Same as [`Self::search_pages`], optionally scoped to documents whose relative path contains `path_filter`.
+    pub fn search_pages_filtered(
+        &self,
+        query: &str,
+        case_insensitive: bool,
+        limit: usize,
+        path_filter: Option<&str>,
+    ) -> Vec<PageSearchHit> {
         let terms = extract_query_terms(query);
+        let pf = path_filter.map(str::trim).filter(|s| !s.is_empty());
         if terms.is_empty() || limit == 0 {
             return Vec::new();
         }
@@ -1879,6 +1967,11 @@ impl VmStore {
                         let Some(doc) = seg.doc(doc_idx) else {
                             continue;
                         };
+                        if let Some(f) = pf {
+                            if !doc.path.contains(f) {
+                                continue;
+                            }
+                        }
                         let page = doc.deepest_page_at(rel);
                         let key = (sid, doc.doc_id, page.local_id);
                         let e = per_page_tf
@@ -1946,7 +2039,9 @@ impl VmStore {
             true
         };
 
-        let primary_cap = if primary_count <= 1 {
+        let primary_cap = if pf.is_some() {
+            (limit * 40).clamp(160, 640)
+        } else if primary_count <= 1 {
             (limit * 6).clamp(28, 96)
         } else {
             (limit * 14).clamp(56, 160)
@@ -1961,7 +2056,11 @@ impl VmStore {
         }
 
         if !sub_terms.is_empty() && (any_primary_missed || scores.len() < limit.saturating_mul(2)) {
-            let sub_cap = (limit * 6).clamp(24, 48);
+            let sub_cap = if pf.is_some() {
+                (limit * 24).clamp(96, 320)
+            } else {
+                (limit * 6).clamp(24, 48)
+            };
             for (term, is_phrase, weight) in &sub_terms {
                 evaluated_terms += 1;
                 score_term(term, *is_phrase, *weight, sub_cap, &mut scores);
@@ -1992,6 +2091,11 @@ impl VmStore {
                 .map(|(i, s)| (s.segment_id(), i))
                 .collect();
             for (doc_path, mref) in &self.manifest.docs {
+                if let Some(f) = pf {
+                    if !doc_path.contains(f) {
+                        continue;
+                    }
+                }
                 let mut hit_any = false;
                 for (_, needle, _) in &path_needles {
                     let matched = if case_insensitive {
@@ -2671,48 +2775,66 @@ pub fn extract_query_terms(query: &str) -> Vec<(String, bool, f64)> {
                         }
                     }
                 }
+                // Conservative English inflection stem fallback (weight 0.45 -> sub_terms only,
+                // so exact hits pay zero overhead while `loading`/`retries`/`truncation` still match).
+                if let Some(stem) = english_stem_fallback(&tok) {
+                    let sl = stem.to_ascii_lowercase();
+                    if sl.len() >= 4 && !is_stopword(&sl) && seen.insert(sl) {
+                        out.push((stem, false, 0.45));
+                    }
+                }
             }
         };
 
     let flush_cjk =
         |buf: &mut String, out: &mut Vec<(String, bool, f64)>, seen: &mut HashSet<String>| {
-            let run: Vec<char> = buf.chars().collect();
+            let raw_run: Vec<char> = buf.chars().collect();
             buf.clear();
-            if run.is_empty() {
+            if raw_run.is_empty() {
                 return;
             }
-            if run.len() == 1 {
-                let s: String = run.iter().collect();
-                if seen.insert(s.clone()) {
-                    out.push((s, false, 0.7));
+            // Split natural-language Chinese clauses on grammatical particles so
+            // `"虚拟内存页表是怎么懒加载的"` yields `"虚拟内存页表"` + `"懒加载"`
+            // instead of cross-particle noise bigrams (`"表是"`, `"加载的"`).
+            let mut clauses: Vec<Vec<char>> = Vec::new();
+            let mut cur: Vec<char> = Vec::new();
+            for &c in &raw_run {
+                if is_cjk_particle(c) {
+                    if !cur.is_empty() {
+                        clauses.push(std::mem::take(&mut cur));
+                    }
+                } else {
+                    cur.push(c);
                 }
-                return;
             }
-            if run.len() <= 8 {
-                let full: String = run.iter().collect();
-                if seen.insert(full.clone()) {
-                    out.push((full, run.len() >= 3, 1.4));
-                }
+            if !cur.is_empty() {
+                clauses.push(cur);
             }
-            for w in run.windows(2) {
-                let bg: String = w.iter().collect();
-                if matches!(
-                    bg.as_str(),
-                    "什么"
-                        | "怎么"
-                        | "如何"
-                        | "为什么"
-                        | "可以"
-                        | "是否"
-                        | "一下"
-                        | "哪些"
-                        | "以及"
-                        | "关于"
-                ) {
+            if clauses.is_empty() {
+                clauses.push(raw_run);
+            }
+            for run in clauses {
+                if run.len() == 1 {
+                    let s: String = run.iter().collect();
+                    if !is_cjk_particle(run[0]) && seen.insert(s.clone()) {
+                        out.push((s, false, 0.7));
+                    }
                     continue;
                 }
-                if seen.insert(bg.clone()) {
-                    out.push((bg, false, 0.85));
+                if run.len() <= 8 {
+                    let full: String = run.iter().collect();
+                    if !is_cjk_stop_bigram(&full) && seen.insert(full.clone()) {
+                        out.push((full, run.len() >= 3, 1.4));
+                    }
+                }
+                for w in run.windows(2) {
+                    let bg: String = w.iter().collect();
+                    if is_cjk_stop_bigram(&bg) {
+                        continue;
+                    }
+                    if seen.insert(bg.clone()) {
+                        out.push((bg, false, 0.85));
+                    }
                 }
             }
         };
@@ -2775,6 +2897,122 @@ fn contains_ascii_icase(haystack: &str, needle_lower: &str) -> bool {
         }
     }
     false
+}
+
+/// Conservative, zero-dependency English inflection stemmer used only as a low-weight
+/// sub-token fallback when exact primary terms miss or return sparse matches.
+fn english_stem_fallback(tok: &str) -> Option<String> {
+    if !tok.is_ascii() || tok.len() < 5 {
+        return None;
+    }
+    let lower = tok.to_ascii_lowercase();
+    if let Some(base) = lower.strip_suffix("ation") {
+        if base.len() >= 4 {
+            return Some(base.to_string());
+        }
+    }
+    if let Some(base) = lower.strip_suffix("tion") {
+        if base.len() >= 4 {
+            return Some(base.to_string());
+        }
+    }
+    if let Some(base) = lower.strip_suffix("ies") {
+        if base.len() >= 3 {
+            return Some(format!("{base}y"));
+        }
+    }
+    if let Some(base) = lower.strip_suffix("ing") {
+        if base.len() >= 4 {
+            let b = base.as_bytes();
+            if b.len() >= 5 && b[b.len() - 1] == b[b.len() - 2] {
+                return Some(base[..base.len() - 1].to_string());
+            }
+            return Some(base.to_string());
+        }
+    }
+    if let Some(base) = lower.strip_suffix("ied") {
+        if base.len() >= 3 {
+            return Some(format!("{base}y"));
+        }
+    }
+    if let Some(base) = lower.strip_suffix("ed") {
+        if base.len() >= 4 {
+            let b = base.as_bytes();
+            if b.len() >= 5 && b[b.len() - 1] == b[b.len() - 2] {
+                return Some(base[..base.len() - 1].to_string());
+            }
+            return Some(base.to_string());
+        }
+    }
+    if let Some(base) = lower.strip_suffix("es") {
+        if base.len() >= 4
+            && (base.ends_with('s')
+                || base.ends_with('x')
+                || base.ends_with('z')
+                || base.ends_with("ch")
+                || base.ends_with("sh"))
+        {
+            return Some(base.to_string());
+        }
+    }
+    if let Some(base) = lower.strip_suffix('s') {
+        if base.len() >= 4 && !base.ends_with('s') && !base.ends_with('u') {
+            return Some(base.to_string());
+        }
+    }
+    None
+}
+
+#[inline]
+fn is_cjk_particle(c: char) -> bool {
+    matches!(
+        c,
+        '的' | '了'
+            | '着'
+            | '过'
+            | '吗'
+            | '呢'
+            | '吧'
+            | '啊'
+            | '呀'
+            | '是'
+            | '在'
+            | '把'
+            | '被'
+            | '给'
+            | '让'
+            | '从'
+            | '到'
+            | '对'
+            | '和'
+            | '与'
+            | '及'
+            | '或'
+            | '都'
+            | '也'
+            | '就'
+    )
+}
+
+#[inline]
+fn is_cjk_stop_bigram(bg: &str) -> bool {
+    matches!(
+        bg,
+        "什么"
+            | "怎么"
+            | "怎样"
+            | "如何"
+            | "为什"
+            | "可以"
+            | "是否"
+            | "一下"
+            | "哪些"
+            | "哪里"
+            | "以及"
+            | "关于"
+            | "为什么"
+            | "怎么样"
+    )
 }
 
 /// Split `CamelCase` / `PascalCase` / `HTTPServer` identifiers into component words.

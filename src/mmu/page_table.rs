@@ -138,6 +138,19 @@ pub struct DocMetadata {
     pub extra: BTreeMap<String, String>,
 }
 
+impl DocMetadata {
+    pub fn is_empty(&self) -> bool {
+        self.title.is_none()
+            && self.version.is_none()
+            && self.date.is_none()
+            && self.author.is_none()
+            && self.status.is_none()
+            && self.supersedes.is_none()
+            && self.tags.is_empty()
+            && self.extra.is_empty()
+    }
+}
+
 /// Cross-document reference (Markdown link, wiki link, code import/use).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CrossRef {

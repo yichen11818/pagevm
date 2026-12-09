@@ -179,38 +179,58 @@ fn dispatch_tool(
         "vm_tree" => {
             let filter = args["filter"].as_str().unwrap_or("");
             let max_depth = args["max_depth"].as_u64().unwrap_or(2) as u8;
-            let docs: Vec<Value> = store
-                .live_docs()
+            let limit = args["limit"].as_u64().unwrap_or(40).clamp(1, 200) as usize;
+            let offset = args["offset"].as_u64().unwrap_or(0) as usize;
+            let (total_docs, slice) = store.live_docs_page(filter, offset, limit);
+            let docs: Vec<Value> = slice
                 .into_iter()
-                .filter(|d| filter.is_empty() || d.path.contains(filter))
                 .map(|d| {
                     let pages: Vec<Value> = d
                         .pages
                         .iter()
                         .filter(|p| p.depth <= max_depth)
                         .map(|p| {
-                            json!({
-                                "addr": p.addr,
-                                "kind": p.kind.as_str(),
-                                "depth": p.depth,
-                                "title": p.title,
-                                "line_start": p.line_start,
-                                "line_end": p.line_end,
-                                "est_tokens": p.est_tokens,
-                                "summary": store.sleep_state().page_summaries.get(&p.addr),
-                            })
+                            let mut obj = serde_json::Map::new();
+                            obj.insert("addr".into(), json!(p.addr));
+                            obj.insert("kind".into(), json!(p.kind.as_str()));
+                            obj.insert("depth".into(), json!(p.depth));
+                            obj.insert("title".into(), json!(p.title));
+                            obj.insert("line_start".into(), json!(p.line_start));
+                            obj.insert("line_end".into(), json!(p.line_end));
+                            obj.insert("est_tokens".into(), json!(p.est_tokens));
+                            if let Some(s) = store.sleep_state().page_summaries.get(&p.addr) {
+                                obj.insert("summary".into(), json!(s));
+                            }
+                            Value::Object(obj)
                         })
                         .collect();
-                    json!({
-                        "path": d.path,
-                        "language": d.language,
-                        "est_tokens": d.est_tokens,
-                        "metadata": d.metadata,
-                        "pages": pages
-                    })
+                    let mut doc_obj = serde_json::Map::new();
+                    doc_obj.insert("path".into(), json!(d.path));
+                    doc_obj.insert("language".into(), json!(d.language));
+                    doc_obj.insert("est_tokens".into(), json!(d.est_tokens));
+                    if !d.metadata.is_empty() {
+                        doc_obj.insert("metadata".into(), json!(d.metadata));
+                    }
+                    doc_obj.insert("pages".into(), Value::Array(pages));
+                    Value::Object(doc_obj)
                 })
                 .collect();
-            Ok(json!({ "docs": docs }))
+            let returned_docs = docs.len();
+            let truncated = offset.saturating_add(returned_docs) < total_docs;
+            let mut out = json!({
+                "total_docs": total_docs,
+                "returned_docs": returned_docs,
+                "offset": offset,
+                "truncated": truncated,
+                "docs": docs
+            });
+            if truncated {
+                out["next_offset"] = json!(offset + returned_docs);
+                out["hint"] = json!(
+                    "Tree output was paginated to protect context budget. Pass `filter` (e.g. a directory prefix) or `offset`/`limit` to browse more documents."
+                );
+            }
+            Ok(out)
         }
         "vm_count" => {
             let pat = args["pattern"].as_str().unwrap_or("");
@@ -222,14 +242,16 @@ fn dispatch_tool(
             let ci = args["case_insensitive"].as_bool().unwrap_or(false);
             let limit = args["limit"].as_u64().unwrap_or(15).min(100) as usize;
             let ctx = args["context_bytes"].as_u64().unwrap_or(80).min(400) as u32;
-            let (total, hits) = store.locate(pat, ci, limit, ctx);
+            let path_filter = args["path_filter"].as_str();
+            let (total, hits) = store.locate_filtered(pat, ci, limit, ctx, path_filter);
             Ok(json!({ "pattern": pat, "total": total, "returned": hits.len(), "hits": hits }))
         }
         "vm_search_pages" => {
             let q = args["query"].as_str().unwrap_or("");
             let ci = args["case_insensitive"].as_bool().unwrap_or(true);
             let limit = args["limit"].as_u64().unwrap_or(10).min(50) as usize;
-            let hits = store.search_pages(q, ci, limit);
+            let path_filter = args["path_filter"].as_str();
+            let hits = store.search_pages_filtered(q, ci, limit, path_filter);
             Ok(json!({ "query": q, "hits": hits }))
         }
         "vm_regex" => {
@@ -330,7 +352,7 @@ fn dispatch_tool(
         Ok(val) => json!({
             "content": [{
                 "type": "text",
-                "text": serde_json::to_string_pretty(&val).unwrap_or_default()
+                "text": serde_json::to_string(&val).unwrap_or_default()
             }],
             "isError": false
         }),
@@ -373,13 +395,15 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "vm_tree",
-            "description": "Browse the zero-chunk hierarchical Page Table (documents, Markdown headings, code functions/classes/structs, config sections) with token estimates and optional sleep-time summaries. Use before vm_page_in to orient yourself without loading full files.",
+            "description": "Browse the zero-chunk hierarchical Page Table (documents, Markdown headings, code functions/classes/structs, config sections) with token estimates and optional sleep-time summaries. Paginated by default (`limit: 40`) to protect context budget on large repos; pass `filter` or `offset` to narrow results before calling `vm_page_in`.",
             "annotations": ro("Browse Structural Page Table"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "filter": { "type": "string", "description": "Optional case-sensitive substring filter on document relative path (e.g. `src/auth` or `README`)." },
-                    "max_depth": { "type": "integer", "minimum": 0, "maximum": 16, "default": 2, "description": "Maximum structural heading/symbol nesting depth to return." }
+                    "max_depth": { "type": "integer", "minimum": 0, "maximum": 16, "default": 2, "description": "Maximum structural heading/symbol nesting depth to return." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 40, "description": "Maximum number of documents to return per page (default 40, capped at 200)." },
+                    "offset": { "type": "integer", "minimum": 0, "default": 0, "description": "0-based document offset for paginating through large repositories." }
                 },
                 "additionalProperties": false
             }
@@ -400,7 +424,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "vm_locate",
-            "description": "Locate exact occurrences of any literal substring via FM-Index backward search, mapped to enclosing structural page address (`doc#pN`), 1-indexed line, column, and surrounding context snippet. Use when you know a specific identifier, flag, error code, or phrase.",
+            "description": "Locate exact occurrences of any literal substring via FM-Index backward search, mapped to enclosing structural page address (`doc#pN`), 1-indexed line, column, and surrounding context snippet. Use when you know a specific identifier, flag, error code, or phrase; pass `path_filter` to scope to a subdirectory.",
             "annotations": ro("Locate Exact Substring"),
             "inputSchema": {
                 "type": "object",
@@ -408,7 +432,8 @@ pub fn tool_definitions() -> Value {
                     "pattern": { "type": "string", "description": "Exact literal substring to locate across live documents." },
                     "case_insensitive": { "type": "boolean", "default": false, "description": "Fold ASCII letter case when locating occurrences." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 15, "description": "Maximum number of hit coordinates to return (capped at 100)." },
-                    "context_bytes": { "type": "integer", "minimum": 0, "maximum": 400, "default": 80, "description": "Bytes of surrounding snippet context on each side of a match (capped at 400)." }
+                    "context_bytes": { "type": "integer", "minimum": 0, "maximum": 400, "default": 80, "description": "Bytes of surrounding snippet context on each side of a match (capped at 400)." },
+                    "path_filter": { "type": "string", "description": "Optional substring filter on document relative path (e.g. `src/` or `.md`) to narrow matches." }
                 },
                 "required": ["pattern"],
                 "additionalProperties": false
@@ -416,14 +441,15 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "vm_search_pages",
-            "description": "Zero-vector, zero-chunk structural page search ranking intact sections and code symbols using FM-Index IDF, term coverage, proximity, exact quoted phrases, filename match, and title bonuses. Preferred entry point for multi-word queries; mount top hits with vm_page_in.",
+            "description": "Zero-vector, zero-chunk structural page search ranking intact sections and code symbols using FM-Index IDF, term coverage, proximity, exact quoted phrases, stem/CJK fallbacks, filename match, and title bonuses. Preferred entry point for multi-word queries; pass `path_filter` to scope to a subdirectory and mount top hits with `vm_page_in`.",
             "annotations": ro("Search Structural Pages"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string", "description": "Search query terms; wrap exact multi-word phrases in double quotes." },
                     "case_insensitive": { "type": "boolean", "default": true, "description": "Fold ASCII letter case during page scoring." },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10, "description": "Maximum ranked structural pages to return (capped at 50)." }
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10, "description": "Maximum ranked structural pages to return (capped at 50)." },
+                    "path_filter": { "type": "string", "description": "Optional substring filter on document relative path (e.g. `src/` or `docs/`) to restrict ranked pages." }
                 },
                 "required": ["query"],
                 "additionalProperties": false
@@ -565,26 +591,26 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "vm_dupes",
-            "description": "List exact repeated text blocks discovered across documents via Kasai BWT/LCP intervals (zero embeddings).",
+            "description": "List exact repeated text or code blocks discovered across documents via Kasai BWT/LCP intervals (zero embeddings), returning block length, occurrence count, preview snippet, and all matching `doc#pN` locations. Use when auditing copy-pasted logic, duplicated policies, or redundant boilerplate across a repository (populated during initial index or `pagevm sleep`).",
             "annotations": ro("List Exact Repeated Blocks"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 64, "default": 15, "description": "Maximum repeated-block groups to return (capped at 64)." }
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 64, "default": 15, "description": "Maximum number of repeated-block groups to return, sorted by length and frequency (default 15, capped at 64)." }
                 },
                 "additionalProperties": false
             }
         },
         {
             "name": "vm_next",
-            "description": "Infini-gram style continuation frequency lookup returning the most common byte spans immediately following an exact prefix string.",
+            "description": "Infini-gram style prefix continuation frequency lookup returning the total match count and top-k most common exact byte spans immediately following a literal prefix across the corpus. Use to enumerate all error codes, config keys, enum variants, or API routes sharing a common prefix (e.g. `ERR_`, `PAGEVM_`, `/api/v1/`) without running regex or scanning full files.",
             "annotations": ro("Prefix Continuation Frequencies"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "prefix": { "type": "string", "description": "Exact literal prefix string to inspect right-hand continuations for." },
-                    "span_bytes": { "type": "integer", "minimum": 1, "maximum": 128, "default": 32, "description": "Number of bytes to extract after each prefix match (capped at 128)." },
-                    "top_k": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10, "description": "Maximum top continuation strings to return (capped at 50)." }
+                    "prefix": { "type": "string", "description": "Exact case-sensitive literal prefix to inspect right-hand continuations for (e.g. `ERR_` or `pub fn `)." },
+                    "span_bytes": { "type": "integer", "minimum": 1, "maximum": 128, "default": 32, "description": "Number of UTF-8 bytes extracted immediately after each prefix occurrence (default 32, capped at 128)." },
+                    "top_k": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10, "description": "Maximum distinct continuation strings to return, ordered by descending frequency (default 10, capped at 50)." }
                 },
                 "required": ["prefix"],
                 "additionalProperties": false

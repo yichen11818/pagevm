@@ -98,7 +98,34 @@ pub fn snapshot_dir(source: &Path, store_dir: &Path, respect_gitignore: bool) ->
         .require_git(false)
         .git_ignore(respect_gitignore)
         .git_global(respect_gitignore)
-        .git_exclude(respect_gitignore);
+        .git_exclude(respect_gitignore)
+        .filter_entry(move |e| {
+            if e.depth() == 0 {
+                return true;
+            }
+            if !e.file_type().is_some_and(|ft| ft.is_dir()) {
+                return true;
+            }
+            let name = e.file_name().to_string_lossy();
+            if matches!(name.as_ref(), ".git" | ".pagevm") {
+                return false;
+            }
+            if respect_gitignore
+                && matches!(
+                    name.as_ref(),
+                    "node_modules"
+                        | "target"
+                        | ".venv"
+                        | "venv"
+                        | "__pycache__"
+                        | ".next"
+                        | ".nuxt"
+                )
+            {
+                return false;
+            }
+            true
+        });
 
     for entry in wb.build().flatten() {
         let path = entry.path();
