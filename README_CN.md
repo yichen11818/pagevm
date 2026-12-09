@@ -13,7 +13,7 @@
 [![Rust](https://img.shields.io/badge/Rust-单二进制%20(~7.5%20MiB)-38bdf8.svg)](Cargo.toml)
 [![MCP](https://img.shields.io/badge/MCP-17%20个原生工具-fbbf24.svg)](#一键接入-mcp-server)
 
-[English](README.md) | **简体中文**
+[English](README.md) | **简体中文** | [官网](https://yichen11818.github.io/pagevm/)
 
 <br/>
 
@@ -26,13 +26,21 @@
 **一行安装预编译单二进制**（无需安装 Rust，自动校验 SHA-256）：
 
 ```bash
-# macOS (Apple Silicon / Intel) & Linux (x86_64)
+# Homebrew（macOS Apple Silicon / Intel & Linux x86_64）
+brew install yichen11818/tap/pagevm
+
+# macOS / Linux 一键安装脚本
 curl -fsSL https://raw.githubusercontent.com/yichen11818/pagevm/main/scripts/install.sh | sh
 ```
 
 ```powershell
 # Windows (x86_64 PowerShell)
 irm https://raw.githubusercontent.com/yichen11818/pagevm/main/scripts/install.ps1 | iex
+```
+
+```bash
+# 官方 GHCR Docker 镜像（非 root stdio MCP Server）
+docker run -i --rm -v "$PWD:/data:ro" -v pagevm-store:/store ghcr.io/yichen11818/pagevm
 ```
 
 ---

@@ -2,6 +2,30 @@
 
 All notable changes to **PageVM** are documented here.
 
+## [0.7.0] - 2026-12-10
+
+### Added
+- **Lazy paginated `vm_tree` (`VmStore::live_docs_page`, `src/server/mcp.rs`)**:
+  - `vm_tree` now defaults to `limit: 40` (max `200`) with `offset: 0` and emits `total_docs`, `returned_docs`, `truncated`, and `next_offset`, inflating **only** the `PVM1` v5 64-doc metadata block(s) covering the requested slice.
+  - Prevents context-window overflows on large repositories (measured on a 318-file repo: `vm_tree` payload drops from `903 KB` to `100 KB` at default `limit: 40` / `max_depth: 2`, **`-88.9%`**; on `pagevm` itself, `222 KB → 47.5 KB`, **`-78.6%`**).
+- **Scoped `path_filter` across MCP & CLI**:
+  - Added optional `path_filter` to `vm_search_pages` and `vm_locate`, `VmStore::search_pages_filtered` / `locate_filtered`, and `--path <SUBSTR>` on `pagevm search` so users and agents can restrict searches to a subdirectory or file pattern (e.g. `src/` or `docs/`).
+- **Smarter natural-query retrieval (`extract_query_terms`, `src/mmu/store.rs`)**:
+  - Added conservative zero-dependency English inflection stem fallbacks (`-ies`, `-ing`, `-ed`, `-tion`, `-es`/`-s`) in low-weight `sub_terms` (zero latency cost on exact hits; surfaces `load`/`retry`/`truncate` when querying `"loading"`, `"retries"`, or `"truncation"`).
+  - Split natural-language Chinese clauses on grammatical particles (`的/了/是/在/和/与/...`) and fixed the 3-char `"为什么"` stop-bigram guard so multi-clause Chinese questions avoid cross-particle noise.
+- **Default junk-directory pruning (`store.rs`, `watcher.rs`)**:
+  - Directory-level `WalkBuilder::filter_entry` skips `node_modules`, `target`, `.venv`, `venv`, `__pycache__`, `.next`, `.nuxt`, `.git`, and `.pagevm` by default even in non-git folders without `.gitignore` (still overridable with `--no-ignore`).
+- **Official MCP Registry, GHCR OCI image, Homebrew tap & Claude Code plugin**:
+  - Added root `server.json` (`io.github.yichen11818/pagevm`), OCI label in `Dockerfile`, and `.github/workflows/publish-mcp.yml` publishing `ghcr.io/yichen11818/pagevm` + GitHub OIDC submission to `registry.modelcontextprotocol.io`.
+  - Added Claude Code plugin marketplace manifest (`.claude-plugin/marketplace.json`, `plugins/pagevm/`).
+  - Published Homebrew tap formula (`brew install yichen11818/tap/pagevm`).
+- **MCP Tool Quality & Token Efficiency (`src/server/mcp.rs`)**:
+  - Switched MCP `tools/call` text payloads from pretty-printed to compact JSON (`~35–45%` fewer wasted whitespace tokens per tool call) and omitted null `summary` / empty `metadata` fields in `vm_tree`.
+  - Expanded `vm_dupes` and `vm_next` tool descriptions and parameter guidance (all 17 tools annotated with `readOnlyHint`/`idempotentHint`/`destructiveHint`).
+
+### Tests
+- Added `test_v07_lazy_tree_pagination_path_filter_stems_cjk_and_default_dir_skip` (**24 total Rust tests**, zero new external Rust crates).
+
 ## [0.6.0] - 2026-12-09
 
 ### Added

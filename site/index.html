@@ -337,7 +337,7 @@
 
 <header>
   <nav class="nav">
-    <a class="brand" href="#">pagevm <span>v0.6.0 · MIT</span></a>
+    <a class="brand" href="#">pagevm <span>v0.7.0 · MIT</span></a>
     <div class="nav-links">
       <a href="#playground" class="hide-sm">Demo</a>
       <a href="#benchmarks" class="hide-sm">Benchmarks</a>
@@ -407,17 +407,17 @@
     <div class="cmd-grid">
       <div class="cmd-box">
         <div class="tabs" data-group="install">
-          <button class="tab active" data-cmd="curl -fsSL https://raw.githubusercontent.com/yichen11818/pagevm/main/scripts/install.sh | sh" data-note="macOS (Apple Silicon / Intel) & Linux (x86_64)">macOS / Linux</button>
-          <button class="tab" data-cmd="irm https://raw.githubusercontent.com/yichen11818/pagevm/main/scripts/install.ps1 | iex" data-note="Windows (x86_64 PowerShell)">Windows</button>
-          <button class="tab" data-cmd="docker build -t pagevm https://github.com/yichen11818/pagevm.git
-docker run -i --rm -v &quot;$PWD:/data:ro&quot; -v pagevm-store:/store pagevm" data-note="Non-root Debian bookworm-slim container · stdio MCP">Docker</button>
+          <button class="tab active" data-cmd="brew install yichen11818/tap/pagevm" data-note="Homebrew tap (macOS Apple Silicon / Intel & Linux x86_64)">Homebrew</button>
+          <button class="tab" data-cmd="curl -fsSL https://raw.githubusercontent.com/yichen11818/pagevm/main/scripts/install.sh | sh" data-note="macOS (Apple Silicon / Intel) & Linux (x86_64) · SHA-256 verified">Shell</button>
+          <button class="tab" data-cmd="irm https://raw.githubusercontent.com/yichen11818/pagevm/main/scripts/install.ps1 | iex" data-note="Windows (x86_64 PowerShell) · SHA-256 verified">Windows</button>
+          <button class="tab" data-cmd="docker run -i --rm -v &quot;$PWD:/data:ro&quot; -v pagevm-store:/store ghcr.io/yichen11818/pagevm" data-note="Official GHCR non-root container · io.github.yichen11818/pagevm">Docker</button>
           <button class="tab" data-cmd="cargo install --git https://github.com/yichen11818/pagevm" data-note="Build from source (Rust 1.78+)">Source</button>
         </div>
         <div class="code-row">
-          <pre id="install-code">curl -fsSL https://raw.githubusercontent.com/yichen11818/pagevm/main/scripts/install.sh | sh</pre>
+          <pre id="install-code">brew install yichen11818/tap/pagevm</pre>
           <button class="copy-btn" data-copy="install-code">Copy</button>
         </div>
-        <div class="cmd-note" id="install-note">macOS (Apple Silicon / Intel) &amp; Linux (x86_64)</div>
+        <div class="cmd-note" id="install-note">Homebrew tap (macOS Apple Silicon / Intel &amp; Linux x86_64)</div>
       </div>
 
       <div class="cmd-box">

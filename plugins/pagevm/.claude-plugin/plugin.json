@@ -1,0 +1,12 @@
+{
+  "name": "pagevm",
+  "version": "0.7.0",
+  "description": "Virtual Memory for LLMs — 17-tool zero-chunk FM-Index MCP server with intact page mounting, verbatim quote verification, and MemR3 context GC.",
+  "author": {
+    "name": "yichen11818",
+    "url": "https://github.com/yichen11818"
+  },
+  "homepage": "https://yichen11818.github.io/pagevm/",
+  "repository": "https://github.com/yichen11818/pagevm",
+  "license": "MIT"
+}

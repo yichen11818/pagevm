@@ -1,0 +1,23 @@
+{
+  "name": "pagevm-marketplace",
+  "owner": {
+    "name": "yichen11818",
+    "url": "https://github.com/yichen11818"
+  },
+  "plugins": [
+    {
+      "name": "pagevm",
+      "source": "./plugins/pagevm",
+      "description": "Zero-chunk, zero-vector virtual memory MCP server and MemR3 retrieval workflow skill for large codebases and docs.",
+      "version": "0.7.0",
+      "author": {
+        "name": "yichen11818",
+        "url": "https://github.com/yichen11818"
+      },
+      "homepage": "https://yichen11818.github.io/pagevm/",
+      "repository": "https://github.com/yichen11818/pagevm",
+      "license": "MIT",
+      "keywords": ["mcp", "rag", "fm-index", "virtual-memory", "rust", "context-gc"]
+    }
+  ]
+}

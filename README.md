@@ -27,13 +27,21 @@
 **One-line install** (prebuilt single binary — no Rust toolchain required, SHA-256 verified):
 
 ```bash
-# macOS (Apple Silicon / Intel) & Linux (x86_64)
+# Homebrew (macOS Apple Silicon / Intel & Linux x86_64)
+brew install yichen11818/tap/pagevm
+
+# macOS / Linux shell installer
 curl -fsSL https://raw.githubusercontent.com/yichen11818/pagevm/main/scripts/install.sh | sh
 ```
 
 ```powershell
 # Windows (x86_64 PowerShell)
 irm https://raw.githubusercontent.com/yichen11818/pagevm/main/scripts/install.ps1 | iex
+```
+
+```bash
+# Official OCI / Docker image (non-root stdio MCP server)
+docker run -i --rm -v "$PWD:/data:ro" -v pagevm-store:/store ghcr.io/yichen11818/pagevm
 ```
 
 ---
@@ -329,7 +337,8 @@ Every retrieval design makes trade-offs. Here is where PageVM is **not** magic:
 - [x] Optional SIMD / AVX2 / NEON popcount rank kernel in `CompactBitVec` (`v0.4.0`, runtime-detected, zero external crates)
 - [ ] Optional `tree-sitter` parser feature for deeper AST symbol & call-graph pages
 - [x] Built-in DOCX layout-preserving extractor & optional `pdftotext` PDF bridge (`v0.6.0`, `--extract-docs`, zero new crates)
-- [ ] Native PyO3 / `pip install pagevm` prebuilt wheels & Homebrew formula
+- [x] Homebrew tap (`brew install yichen11818/tap/pagevm`), GHCR OCI image & Official MCP Registry (`io.github.yichen11818/pagevm`, `v0.7.0`)
+- [ ] Native `crates.io` (`cargo install pagevm`) & PyPI (`pip install pagevm`) prebuilt wheels
 - [x] Standardized Multi-Hop QA & Repository QA evaluation harness (`v0.5.0`, `scripts/bench_rag_eval.py`)
 
 ---

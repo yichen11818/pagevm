@@ -1,0 +1,35 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.yichen11818/pagevm",
+  "title": "PageVM — Virtual Memory for LLMs",
+  "description": "Zero-chunk, zero-vector FM-Index knowledge engine and 17-tool MCP server in pure Rust (~39% raw size, demand-paged mmap, verbatim quote proofs, MemR3 context GC).",
+  "version": "0.7.0",
+  "websiteUrl": "https://yichen11818.github.io/pagevm/",
+  "repository": {
+    "url": "https://github.com/yichen11818/pagevm",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "oci",
+      "identifier": "ghcr.io/yichen11818/pagevm:0.7.0",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "PAGEVM_MMAP",
+          "description": "Set to 1 to load .pvm segments via zero-copy OS memory mapping (demand-paged FM-Index & PVM1 v5 lazy page tables).",
+          "isRequired": false,
+          "default": "1"
+        },
+        {
+          "name": "PAGEVM_STORE",
+          "description": "Directory path storing compressed .pvm segments and manifest.json inside the container.",
+          "isRequired": false,
+          "default": "/store"
+        }
+      ]
+    }
+  ]
+}

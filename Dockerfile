@@ -25,7 +25,8 @@ LABEL org.opencontainers.image.title="pagevm" \
       org.opencontainers.image.description="Virtual Memory for LLMs — zero-chunk, zero-vector FM-Index knowledge engine and MCP server" \
       org.opencontainers.image.source="https://github.com/yichen11818/pagevm" \
       org.opencontainers.image.url="https://yichen11818.github.io/pagevm/" \
-      org.opencontainers.image.licenses="MIT"
+      org.opencontainers.image.licenses="MIT" \
+      io.modelcontextprotocol.server.name="io.github.yichen11818/pagevm"
 
 ENV PAGEVM_STORE=/store \
     PAGEVM_MMAP=1

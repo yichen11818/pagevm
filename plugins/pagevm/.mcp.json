@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "pagevm": {
+      "command": "pagevm",
+      "args": [
+        "--store",
+        ".pagevm",
+        "--mmap",
+        "mcp",
+        "--watch",
+        ".",
+        "--budget",
+        "16384"
+      ]
+    }
+  }
+}

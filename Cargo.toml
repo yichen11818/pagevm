@@ -1,6 +1,6 @@
 [package]
 name = "pagevm"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 rust-version = "1.78"
 authors = ["yichen11818"]
@@ -12,10 +12,12 @@ documentation = "https://github.com/yichen11818/pagevm/tree/main/docs"
 keywords = ["llm", "rag", "fm-index", "mcp", "virtual-memory"]
 categories = ["command-line-utilities", "text-processing", "algorithms", "compression"]
 exclude = [
+    ".claude-plugin/",
     ".github/",
     "bench_tmp/",
     "docs/assets/*.gif",
     "docs/assets/*.png",
+    "plugins/",
     "site/",
     "Dockerfile",
     ".dockerignore",
