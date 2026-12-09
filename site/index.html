@@ -256,6 +256,57 @@
   .two-col-4 .col-box:nth-child(2n) { border-right: none; }
   .two-col-4 .col-box:nth-last-child(-n+2) { border-bottom: none; }
 
+  /* Playground */
+  .pg-grid { display: grid; grid-template-columns: 1.25fr 0.75fr; }
+  .pg-pane { border-right: 1px solid var(--bd); display: flex; flex-direction: column; min-width: 0; }
+  .pg-pane:last-child { border-right: none; }
+  .pg-bar {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    padding: 10px 16px; border-bottom: 1px solid var(--bd); background: var(--s1);
+  }
+  .pg-input {
+    flex: 1; min-width: 160px;
+    background: var(--bg); color: var(--fg); border: 1px solid var(--bd);
+    border-radius: 2px; padding: 6px 10px; font-family: var(--mono); font-size: 12px; outline: none;
+  }
+  .pg-input:focus { border-color: var(--bd2); }
+  .pg-chip {
+    font-family: var(--mono); font-size: 11px; color: var(--fg2);
+    background: transparent; border: 1px solid var(--bd); border-radius: 2px;
+    padding: 3px 8px; cursor: pointer;
+  }
+  .pg-chip:hover { color: var(--fg); border-color: var(--bd2); background: var(--s2); }
+  .pg-hits { display: flex; flex-direction: column; }
+  .pg-hit {
+    padding: 12px 16px; border-bottom: 1px solid var(--bd);
+    display: flex; flex-direction: column; gap: 6px;
+  }
+  .pg-hit:last-child { border-bottom: none; }
+  .pg-hit-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .pg-addr { font-family: var(--mono); font-size: 12px; font-weight: 600; color: var(--fg); }
+  .pg-meta { font-family: var(--mono); font-size: 11px; color: var(--dim); }
+  .pg-pre {
+    margin: 0; padding: 8px 10px; background: var(--s1); border: 1px solid var(--bd);
+    font-size: 11.5px; color: var(--fg2); overflow-x: auto; white-space: pre-wrap; line-height: 1.45;
+  }
+  .pg-pre mark { background: var(--fg); color: var(--bg); padding: 0 2px; }
+  .pg-btn {
+    font-family: var(--mono); font-size: 11px; padding: 3px 9px; border-radius: 2px;
+    border: 1px solid var(--bd2); background: var(--fg); color: var(--bg); cursor: pointer;
+  }
+  .pg-btn.ghost { background: transparent; color: var(--fg2); border-color: var(--bd); }
+  .pg-btn.ghost:hover { color: var(--fg); border-color: var(--bd2); background: var(--s2); }
+  .pg-ram-box { padding: 14px 16px; border-bottom: 1px solid var(--bd); display: flex; flex-direction: column; gap: 8px; }
+  .pg-ram-row { display: flex; justify-content: space-between; font-family: var(--mono); font-size: 11px; color: var(--fg2); }
+  .pg-slot {
+    padding: 8px 10px; border: 1px solid var(--bd); background: var(--s1);
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    font-family: var(--mono); font-size: 11px;
+  }
+  .pg-slot.stub { border-style: dashed; color: var(--dim); background: var(--bg); }
+  .pg-verify { padding: 14px 16px; display: flex; flex-direction: column; gap: 8px; }
+  .pg-badge { font-family: var(--mono); font-size: 11px; font-weight: 600; }
+
   /* Footer */
   footer {
     max-width: var(--max); margin: 0 auto;
@@ -272,9 +323,9 @@
     .telemetry, .pipe { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .metric:nth-child(2n), .stage:nth-child(2n) { border-right: none; }
     .metric:nth-child(-n+2), .stage:nth-child(-n+2) { border-bottom: 1px solid var(--bd); }
-    .cmd-grid, .chart-grid, .two-col { grid-template-columns: 1fr; }
-    .cmd-box, .chart-cell, .col-box { border-right: none; border-bottom: 1px solid var(--bd); }
-    .cmd-box:last-child, .chart-cell:last-child, .col-box:last-child { border-bottom: none; }
+    .cmd-grid, .chart-grid, .two-col, .pg-grid { grid-template-columns: 1fr; }
+    .cmd-box, .chart-cell, .col-box, .pg-pane { border-right: none; border-bottom: 1px solid var(--bd); }
+    .cmd-box:last-child, .chart-cell:last-child, .col-box:last-child, .pg-pane:last-child { border-bottom: none; }
     .nav-links a.hide-sm { display: none; }
     .hero, .pad { padding: 28px 18px; }
     .sec-bar { padding: 8px 18px; }
@@ -288,10 +339,12 @@
   <nav class="nav">
     <a class="brand" href="#">pagevm <span>v0.6.0 · MIT</span></a>
     <div class="nav-links">
+      <a href="#playground" class="hide-sm">Demo</a>
       <a href="#benchmarks" class="hide-sm">Benchmarks</a>
       <a href="#integrity" class="hide-sm">Eval</a>
       <a href="#architecture" class="hide-sm">Architecture</a>
       <a href="#papers" class="hide-sm">Papers</a>
+      <a href="https://glama.ai/mcp/servers/@yichen11818/pagevm" class="hide-sm">Glama</a>
       <a href="https://github.com/yichen11818/pagevm/blob/main/README_CN.md">中文</a>
       <a href="https://github.com/yichen11818/pagevm/releases">Releases</a>
       <a class="nav-cta" href="https://github.com/yichen11818/pagevm">GitHub</a>
@@ -381,6 +434,56 @@ docker run -i --rm -v &quot;$PWD:/data:ro&quot; -v pagevm-store:/store pagevm" d
           <button class="copy-btn" data-copy="setup-code">Copy</button>
         </div>
         <div class="cmd-note" id="setup-note">Safe JSON merge into .mcp.json with .bak backup (--dry-run supported)</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Interactive Zero-Install Playground -->
+  <section id="playground">
+    <div class="sec-bar">
+      <strong>Interactive Playground</strong>
+      <span>Real <code>examples/sample_kb/</code> pages · zero-install client preview</span>
+    </div>
+    <div class="pg-grid">
+      <div class="pg-pane">
+        <div class="pg-bar">
+          <input id="pg-q" class="pg-input" type="text" value="ERR_REFRESH_REUSE_4019" placeholder="Search exact symbol, mid-word, or CJK..." aria-label="Search sample pages" />
+          <button class="pg-chip" data-q="ERR_REFRESH_REUSE_4019">ERR_REFRESH_REUSE_4019</button>
+          <button class="pg-chip" data-q="15 分钟">15 分钟</button>
+          <button class="pg-chip" data-q="try_acquire">try_acquire</button>
+          <button class="pg-chip" data-q="Ed25519">Ed25519</button>
+        </div>
+        <div class="pg-hits" id="pg-hits"></div>
+      </div>
+
+      <div class="pg-pane">
+        <div class="pg-ram-box">
+          <div class="pg-ram-row">
+            <strong>WORKING MEMORY (MemR³ RAM)</strong>
+            <span id="pg-ram-stat">0 / 260 tok</span>
+          </div>
+          <div class="track"><div id="pg-ram-fill" class="fill ok" style="width: 0%"></div></div>
+          <div class="pg-ram-row">
+            <span class="dim">Auto LRU eviction over budget</span>
+            <span id="pg-gc-stat" class="dim">GC reclaimed: 0 tok</span>
+          </div>
+          <div id="pg-slots" style="display:flex;flex-direction:column;gap:6px;"></div>
+        </div>
+
+        <div class="pg-verify">
+          <div class="pg-ram-row">
+            <strong>VERBATIM QUOTE PROOF (vm_verify_quote)</strong>
+            <span id="pg-v-badge" class="pg-badge ok">VERIFIED</span>
+          </div>
+          <input id="pg-v-in" class="pg-input" type="text" value="15 minutes" placeholder="Paste any quote to check verbatim match..." aria-label="Verify verbatim quote" />
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button class="pg-chip" data-vq="15 minutes">Valid: 15 minutes</button>
+            <button class="pg-chip" data-vq="14 minutes">Mutated: 14 minutes</button>
+            <button class="pg-chip" data-vq="500 毫秒内吊销">Valid CJK: 500 毫秒内吊销</button>
+            <button class="pg-chip" data-vq="ERR_RATE_LIMIT_4291">Valid: ERR_RATE_LIMIT_4291</button>
+          </div>
+          <div id="pg-v-out" class="pg-meta"></div>
+        </div>
       </div>
     </div>
   </section>
@@ -700,8 +803,9 @@ docker run -i --rm -v &quot;$PWD:/data:ro&quot; -v pagevm-store:/store pagevm" d
 </main>
 
 <footer>
-  <div>MIT © 2026 <a href="https://github.com/yichen11818">yichen11818</a> · <a href="https://linux.do">LINUX DO</a></div>
+  <div>MIT © 2026 <a href="https://github.com/yichen11818">yichen11818</a> · <a href="https://linux.do">LINUX DO</a> · <a href="https://glama.ai/mcp/servers/@yichen11818/pagevm">Glama MCP</a></div>
   <div class="ft-links">
+    <a href="https://glama.ai/mcp/inspector">MCP Inspector</a>
     <a href="https://github.com/yichen11818/pagevm/blob/main/docs/ARCHITECTURE.md">Architecture</a>
     <a href="https://github.com/yichen11818/pagevm/blob/main/docs/BENCHMARKS.md">Benchmarks</a>
     <a href="https://github.com/yichen11818/pagevm/blob/main/docs/PAPERS.md">Papers</a>
@@ -746,6 +850,199 @@ docker run -i --rm -v &quot;$PWD:/data:ro&quot; -v pagevm-store:/store pagevm" d
       }
     });
   });
+
+  // Interactive Playground backed by verbatim examples/sample_kb/ pages
+  const PG_PAGES = [
+    {
+      addr: 'rfc_002_auth_v2.md#p2',
+      title: 'Access Token Lifetime',
+      kind: 'md.h2',
+      lines: [19, 23],
+      tokens: 88,
+      digest: 'v2.0 uses Ed25519 (15m TTL); expired=ERR_TOKEN_EXPIRED_4012, replay=ERR_REFRESH_REUSE_4019',
+      body: '## Access Token Lifetime\n\nUnder v2.0, access tokens switch from HS256 to asymmetric **Ed25519 (EdDSA)** with a strict TTL of **15 minutes** (`900` seconds).\nExpired tokens still return HTTP `401` with error code `ERR_TOKEN_EXPIRED_4012`, while revoked refresh chains return `ERR_REFRESH_REUSE_4019`.'
+    },
+    {
+      addr: 'architecture_cn.md#p1',
+      title: '令牌校验与过期策略',
+      kind: 'md.h2',
+      lines: [14, 18],
+      tokens: 92,
+      digest: 'v2.0 有效期收紧为 15 分钟 (Ed25519)，重放旧刷新令牌 500ms 内吊销并返回 ERR_REFRESH_REUSE_4019',
+      body: '## 令牌校验与过期策略\n\n自 v2.0 起，访问令牌有效期已从 24 小时收紧为 **15 分钟**（900 秒），签名算法统一升级为 **Ed25519**。\n若客户端在令牌轮换后重放旧的刷新令牌，系统将在 500 毫秒内吊销整个 `family_id` 令牌家族，并返回 `ERR_REFRESH_REUSE_4019`。'
+    },
+    {
+      addr: 'src/rate_limiter.rs#p3',
+      title: 'fn try_acquire',
+      kind: 'rs.fn',
+      lines: [22, 35],
+      tokens: 124,
+      digest: 'TokenBucket::try_acquire returns Err((ERR_RATE_LIMIT_4291, retry_after_ms.max(50)))',
+      body: 'pub const ERR_RATE_LIMIT: &str = "ERR_RATE_LIMIT_4291";\n\npub fn try_acquire(&mut self, cost: f64, now_ms: u64) -> Result<(), (&\'static str, u64)> {\n    let elapsed_s = now_ms.saturating_sub(self.last_tick_ms) as f64 / 1000.0;\n    self.tokens = (self.tokens + elapsed_s * self.refill_per_sec).min(self.capacity);\n    self.last_tick_ms = now_ms;\n    if self.tokens >= cost { self.tokens -= cost; Ok(()) }\n    else { Err((ERR_RATE_LIMIT, ((cost - self.tokens) / self.refill_per_sec * 1000.0).ceil() as u64)) }\n}'
+    },
+    {
+      addr: 'architecture_cn.md#p2',
+      title: '多租户限流与熔断',
+      kind: 'md.h2',
+      lines: [19, 25],
+      tokens: 82,
+      digest: 'Free 120 req/min, Enterprise 3000 req/min, returns HTTP 429 ERR_RATE_LIMIT_4291',
+      body: '## 多租户限流与熔断\n\n网关入口采用令牌桶算法（详见 [rate_limiter.rs](src/rate_limiter.rs)）：\n- 免费版租户默认突发容量 `120 req/min`；\n- 企业版租户默认突发容量 `3000 req/min`；\n- 超限统一返回 HTTP `429` 与错误码 `ERR_RATE_LIMIT_4291`，并附带 `Retry-After` 响应头。'
+    }
+  ];
+
+  const PG_BUDGET = 260;
+  let pgResident = ['rfc_002_auth_v2.md#p2'];
+  let pgStubs = [];
+  let pgReclaimed = 0;
+
+  function escHtml(s) {
+    return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  }
+  function highlight(text, q) {
+    const safe = escHtml(text);
+    const trimmed = q.trim();
+    if (!trimmed) return safe;
+    const escRe = trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return safe.replace(new RegExp(escRe, 'gi'), (m) => '<mark>' + m + '</mark>');
+  }
+
+  function renderRam() {
+    const used = pgResident.reduce((acc, a) => acc + (PG_PAGES.find((p) => p.addr === a)?.tokens || 0), 0);
+    const pct = Math.min(100, Math.round((used / PG_BUDGET) * 100));
+    document.getElementById('pg-ram-stat').textContent = `${used} / ${PG_BUDGET} tok (${pct}%)`;
+    const fill = document.getElementById('pg-ram-fill');
+    fill.style.width = pct + '%';
+    fill.className = 'fill ' + (pct > 85 ? 'bad' : 'ok');
+    document.getElementById('pg-gc-stat').textContent = `GC reclaimed: ${pgReclaimed} tok`;
+
+    const slots = document.getElementById('pg-slots');
+    slots.innerHTML = '';
+    pgResident.forEach((addr) => {
+      const p = PG_PAGES.find((x) => x.addr === addr);
+      if (!p) return;
+      const div = document.createElement('div');
+      div.className = 'pg-slot';
+      div.innerHTML = `<span><b>${escHtml(p.addr)}</b> <span class="dim">${p.tokens} tok</span></span><button class="pg-btn ghost" data-evict="${escHtml(p.addr)}">Evict (GC)</button>`;
+      slots.appendChild(div);
+    });
+    pgStubs.forEach((s) => {
+      const div = document.createElement('div');
+      div.className = 'pg-slot stub';
+      div.innerHTML = `<span>[MASKED STUB] ${escHtml(s.addr)} — ${escHtml(s.digest)}</span>`;
+      slots.appendChild(div);
+    });
+    if (!pgResident.length && !pgStubs.length) {
+      slots.innerHTML = '<div class="pg-meta">RAM empty — mount any search hit on the left.</div>';
+    }
+    slots.querySelectorAll('[data-evict]').forEach((b) => {
+      b.addEventListener('click', () => evictPage(b.dataset.evict));
+    });
+  }
+
+  function mountPage(addr) {
+    if (pgResident.includes(addr)) return;
+    const p = PG_PAGES.find((x) => x.addr === addr);
+    if (!p) return;
+    pgStubs = pgStubs.filter((s) => s.addr !== addr);
+    pgResident.push(addr);
+    let used = pgResident.reduce((acc, a) => acc + (PG_PAGES.find((x) => x.addr === a)?.tokens || 0), 0);
+    while (used > PG_BUDGET && pgResident.length > 1) {
+      const oldest = pgResident.shift();
+      const op = PG_PAGES.find((x) => x.addr === oldest);
+      if (op) {
+        pgReclaimed += op.tokens;
+        pgStubs.unshift({ addr: op.addr, digest: op.digest });
+        used -= op.tokens;
+      }
+    }
+    renderRam();
+    renderHits();
+  }
+
+  function evictPage(addr) {
+    const idx = pgResident.indexOf(addr);
+    if (idx === -1) return;
+    pgResident.splice(idx, 1);
+    const p = PG_PAGES.find((x) => x.addr === addr);
+    if (p) {
+      pgReclaimed += p.tokens;
+      pgStubs.unshift({ addr: p.addr, digest: p.digest });
+    }
+    renderRam();
+    renderHits();
+  }
+
+  function renderHits() {
+    const q = document.getElementById('pg-q').value;
+    const ql = q.trim().toLowerCase();
+    const hits = PG_PAGES.filter((p) => !ql || p.body.toLowerCase().includes(ql) || p.title.toLowerCase().includes(ql) || p.addr.toLowerCase().includes(ql));
+    const el = document.getElementById('pg-hits');
+    if (!hits.length) {
+      el.innerHTML = `<div class="pg-hit"><span class="pg-meta">0 exact matches for <code>${escHtml(q)}</code> in sample_kb.</span></div>`;
+      return;
+    }
+    el.innerHTML = hits.map((p) => {
+      const mounted = pgResident.includes(p.addr);
+      return `<div class="pg-hit">
+        <div class="pg-hit-head">
+          <div><span class="pg-addr">${escHtml(p.addr)}</span> <span class="pg-meta">[${p.kind} · L${p.lines[0]}–L${p.lines[1]} · ${p.tokens} tok · intact]</span></div>
+          <button class="pg-btn ${mounted ? 'ghost' : ''}" data-mount="${escHtml(p.addr)}">${mounted ? 'Resident' : 'vm_page_in'}</button>
+        </div>
+        <pre class="pg-pre">${highlight(p.body, q)}</pre>
+      </div>`;
+    }).join('');
+    el.querySelectorAll('[data-mount]').forEach((b) => {
+      b.addEventListener('click', () => mountPage(b.dataset.mount));
+    });
+  }
+
+  function runVerify() {
+    const q = document.getElementById('pg-v-in').value;
+    const badge = document.getElementById('pg-v-badge');
+    const out = document.getElementById('pg-v-out');
+    if (!q) {
+      badge.textContent = 'EMPTY';
+      badge.className = 'pg-badge dim';
+      out.textContent = 'Enter a verbatim quote substring to verify.';
+      return;
+    }
+    const matches = [];
+    PG_PAGES.forEach((p) => {
+      const idx = p.body.indexOf(q);
+      if (idx !== -1) {
+        const lineOff = p.body.slice(0, idx).split('\n').length - 1;
+        matches.push(`${p.addr} (L${p.lines[0] + lineOff})`);
+      }
+    });
+    if (matches.length) {
+      badge.textContent = 'VERIFIED';
+      badge.className = 'pg-badge ok';
+      out.textContent = `Exact verbatim match in ${matches.join(', ')}`;
+    } else {
+      badge.textContent = 'UNVERIFIED';
+      badge.className = 'pg-badge err';
+      out.textContent = '0 exact matches — fabricated or altered citation caught immediately.';
+    }
+  }
+
+  document.getElementById('pg-q').addEventListener('input', renderHits);
+  document.querySelectorAll('[data-q]').forEach((b) => {
+    b.addEventListener('click', () => {
+      document.getElementById('pg-q').value = b.dataset.q;
+      renderHits();
+    });
+  });
+  document.getElementById('pg-v-in').addEventListener('input', runVerify);
+  document.querySelectorAll('[data-vq]').forEach((b) => {
+    b.addEventListener('click', () => {
+      document.getElementById('pg-v-in').value = b.dataset.vq;
+      runVerify();
+    });
+  });
+  renderRam();
+  renderHits();
+  runVerify();
 </script>
 </body>
 </html>

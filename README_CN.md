@@ -205,7 +205,7 @@ pagevm doctor                        # 检查 SIMD 内核、PVM1 版本、mmap �
 }
 ```
 
-Python 零依赖 SDK 用法见 [`python/README.md`](python/README.md) 与 [`examples/python_rlm_demo.py`](examples/python_rlm_demo.py)。
+Python 零依赖 SDK 用法见 [`python/README.md`](python/README.md) 与 [`examples/python_rlm_demo.py`](examples/python_rlm_demo.py)。PageVM 已收录于 [Glama MCP 目录](https://glama.ai/mcp/servers/@yichen11818/pagevm)，可直接浏览 17 个工具定义或使用 [MCP Inspector](https://glama.ai/mcp/inspector) 调试。
 
 ---
 

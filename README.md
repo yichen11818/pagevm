@@ -12,8 +12,9 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-34d399.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-Single%20Binary%20(~7.5%20MiB)-38bdf8.svg)](Cargo.toml)
 [![MCP](https://img.shields.io/badge/MCP-17%20Native%20Tools-fbbf24.svg)](#drop-in-mcp-server)
+[![Glama MCP](https://glama.ai/mcp/servers/@yichen11818/pagevm/badges/score.svg)](https://glama.ai/mcp/servers/@yichen11818/pagevm)
 
-**English** | [简体中文](README_CN.md)
+**English** | [简体中文](README_CN.md) | [Website](https://yichen11818.github.io/pagevm/)
 
 <br/>
 
@@ -265,6 +266,14 @@ Or configure manually (**Claude Desktop / Claude Code**, `examples/mcp_claude_de
   }
 }
 ```
+
+### Glama MCP Directory
+
+PageVM is listed on [Glama MCP Servers](https://glama.ai/mcp/servers/@yichen11818/pagevm) — browse all 17 annotated tools, check its quality score, or test the server using [Glama MCP Inspector](https://glama.ai/mcp/inspector):
+
+<a href="https://glama.ai/mcp/servers/@yichen11818/pagevm">
+  <img width="380" height="200" src="https://glama.ai/mcp/servers/@yichen11818/pagevm/badges/card.svg" alt="PageVM MCP server on Glama" />
+</a>
 
 ---
 
