@@ -2,7 +2,7 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.yichen11818/pagevm",
   "title": "PageVM — Virtual Memory for LLMs",
-  "description": "Zero-chunk, zero-vector FM-Index knowledge engine and 17-tool MCP server in pure Rust (~39% raw size, demand-paged mmap, verbatim quote proofs, MemR3 context GC).",
+  "description": "Zero-chunk, zero-vector Rust FM-Index virtual memory & 17-tool MCP server (~39% raw size).",
   "version": "0.7.0",
   "websiteUrl": "https://yichen11818.github.io/pagevm/",
   "repository": {
