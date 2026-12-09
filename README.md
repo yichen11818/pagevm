@@ -4,8 +4,8 @@
 
 **Virtual Memory for LLMs — Zero-Chunk, Zero-Vector Knowledge Engine**
 
-*Stop shredding documents into 512-token chunks and bloated embeddings.*
-*Mount intact structural pages straight from a compressed FM-Index smaller than your raw text.*
+*Mount intact structural pages from codebases, docs, and specs — straight from a compressed FM-Index smaller than your raw text.*
+*Built for verifiable agent memory (zero chunks, zero vectors); pair with embeddings when you need fuzzy paraphrase recall.*
 
 [![CI](https://github.com/yichen11818/pagevm/actions/workflows/ci.yml/badge.svg)](https://github.com/yichen11818/pagevm/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/yichen11818/pagevm?color=34d399)](https://github.com/yichen11818/pagevm/releases/latest)
@@ -132,6 +132,18 @@ Reproducible via `python scripts/bench_rag_eval.py <dir> --queries 30` (zero API
 | Verbatim quote hallucination check | No | No | No | Manual | **Yes (FM-Index)** |
 | Offline duplicate & version-override scan | No | Partial | No | No | **Yes (LCP + Meta)** |
 | Built-in MCP Server + Web Inspector | Varies | No | External | No | **Yes (1 binary)** |
+
+### When to Use PageVM (and When Not To)
+
+- **Best fit (where PageVM beats both `ripgrep` and Vector RAG)**:
+  - **Structured docs, codebases, RFCs, legal/compliance specs & manuals (`~1 MiB – 2 GiB/seg`)** where code blocks, tables, and section context must never be severed.
+  - **MCP / Coding / Research Agents** needing token-budgeted page mounting (`vm_page_in` / `vm_evict`), microsecond exact symbol/error-code/unsegmented CJK lookup, and verbatim anti-hallucination citation proofs (`vm_verify_quote`).
+  - **Offline / edge / container knowledge packs**: ship a self-contained `.pvm` store smaller than raw text (`~39–46%`, including extracted `.docx`/`.pdf`) with zero vector DB, zero embedding model, and zero external services.
+- **Not a drop-in replacement for**:
+  - **Single-shot colloquial / paraphrase / implicit-subtext recall** (e.g. player/NPC dialogue memory, support FAQs where user intent shares no keywords with stored text): keep dense embeddings (e.g. ONNX/vector search) — or pair both in **Hybrid (RRF)** mode so embeddings handle fuzzy intent while PageVM handles exact lore/rules and verbatim verification.
+  - **Tiny, unstructured, high-write-churn snippets** (e.g. per-turn chat logs or `< 50 KiB` notes): no document hierarchy to mount, and frequent single-record writes fit SQLite or an in-memory store better than LSM FM-Index segments.
+  - **Ad-hoc one-shot search over small live local directories**: `ripgrep` requires zero index build step and reads live files directly.
+  - **Distributed multi-TB clusters or multimodal (image/audio) search**: use dedicated distributed search / vector databases.
 
 ---
 
@@ -324,9 +336,9 @@ Run the ready-made script: `python examples/python_rlm_demo.py`.
 
 Every retrieval design makes trade-offs. Here is where PageVM is **not** magic:
 
-- **Tiny corpora (`< ~50 KiB`)**: Fixed Huffman Wavelet Tree & `C[]` table headers (~10 KiB) make `.pvm` larger than raw text on a handful of tiny notes. Sub-raw compression (`~39–46%`) kicks in once your corpus reaches hundreds of KiB / MiB.
-- **Pure paraphrase queries without shared vocabulary**: Searching `"automobile"` will not directly hit a doc that only says `"car"` in a single lexical call. Pair PageVM with an LLM reasoning loop (`pagevm ask` or MCP agent) that navigates the `vm_tree` hierarchy and tries alternate terms — just like a human engineer reading docs.
-- **Single-node segment sizing**: Current `.pvm` segments use `u32` internal coordinates (safe up to ~2 GiB per segment, multi-segment stores can hold more). Zero-copy `--mmap` keeps `FmIndex` bytes demand-paged in the OS page cache; distributed multi-TB sharding is outside the current single-binary scope.
+- **Pure paraphrase / colloquial subtext queries without shared vocabulary**: Searching `"automobile"` will not hit a doc that only says `"car"` in a single lexical call (nor will keyword-less conversational subtext). Pair PageVM with an LLM reasoning loop (`pagevm ask` or MCP agent) that browses `vm_tree` and tries alternate terms — or combine with dense embeddings (Hybrid / RRF) when single-shot semantic recall is required.
+- **Larger per-hit mounts (intact pages vs fixed chunks)**: Preserving complete sections/code blocks means average mounted pages are larger (`1,480–2,085` tokens vs `155–672` for fixed chunks). Use `vm_read_lines` for targeted slices and `vm_evict` to reclaim context budget.
+- **Read-heavy, single-node scope & tiny corpora**: Fixed Huffman Wavelet Tree & `C[]` headers (~10 KiB) make `.pvm` larger than raw text below `~50 KiB`; LSM segment builds suit read-heavy document stores rather than high-frequency single-record chat appends. Current `.pvm` segments use `u32` internal coordinates (safe up to ~2 GiB per segment, multi-segment stores can hold more); distributed multi-TB sharding and multimodal search are outside the current single-binary scope.
 - **Binary document formats (DOCX / PDF)**: Pass `--extract-docs` to extract headings, lists, and GFM tables natively from `.docx` files (pure Rust, zero new crates, stored as `<file>.docx.md`) and text from `.pdf` files when `pdftotext` is on `PATH`. Complex scanned PDFs still benefit from OCR/layout tools such as `marker` or `docling`.
 
 ---

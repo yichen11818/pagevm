@@ -4,8 +4,8 @@
 
 **面向 LLM 的虚拟内存引擎 — 零切块 · 零向量 · 压缩自索引**
 
-*别再把完整的文档撕成 512-token 碎片、压成有损又臃肿的向量了。*
-*像操作系统管理虚拟内存一样，从比原文还小的 FM-Index 中按需换入完整结构页。*
+*面向代码库、技术文档与规范手册：从比原文还小的 FM-Index 中按需换入完整结构页。*
+*专注可验证的 Agent 内存（零切块、零向量）；若需口语/同义词单跳召回，请保留或配合 Embedding 混合使用。*
 
 [![CI](https://github.com/yichen11818/pagevm/actions/workflows/ci.yml/badge.svg)](https://github.com/yichen11818/pagevm/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/yichen11818/pagevm?color=34d399)](https://github.com/yichen11818/pagevm/releases/latest)
@@ -113,7 +113,21 @@ docker run -i --rm -v "$PWD:/data:ro" -v pagevm-store:/store ghcr.io/yichen11818
 | `new-api` (`28.05 MiB`) | **PageVM 完整结构页 (`.pvm` v4)** | **11.72 MiB (41.8%)** | **100% / 100% / 100%** | **6/6 (100%)** | **0/6 (0%)** | **0（零切块）** |
 | `new-api` (`28.05 MiB`) | FTS5 `trigram` (`512-tok`, 256B 重叠) | 158.30 MiB (**564.2%**) | 100% / 100% / 100% | 5/7 (71%) | 1/7 (14%) | 31 / 16,897 |
 
-<sub>逐字引文校验（<code>vm_verify_quote</code>）：两库真实引文 <b>30/30 (100%)</b> 通过，篡改/幻觉引文误报 <b>0/30 (0%)</b>；MemR³ 上下文 GC 分别避免整文加载 <b>80,545 / 54,000</b> tokens 并回收 <b>30,969 / 8,683</b> tokens。完整说明见 <a href="docs/BENCHMARKS.md">docs/BENCHMARKS.md</a>。</sub>
+<sub>逐字引文校验（<code>vm_verify_quote</code>）：两库真实引文 <b>30/30 (100%)</b> 通过，篡改/幻觉引文误报 <b>0/30 (0%)</b>；MemR³ 上下文 GC 分别避免整文加载 <b>80,545 / 54,000</b> tokens 并回收 <b>30,969 / 8,683</b> tokens。权衡：完整结构页单次挂载均值为 <code>1,480–2,085</code> tokens（固定切块为 <code>155–672</code>），建议配合 <code>vm_read_lines</code> 与 <code>vm_evict</code> 控制上下文预算。完整说明见 <a href="docs/BENCHMARKS.md">docs/BENCHMARKS.md</a>。</sub>
+
+---
+
+## 适用场景与不适用场景（vs `ripgrep` / 向量 RAG）
+
+- **最适合用 PageVM 的场景**：
+  - **中大型结构化文档、代码库、RFC、合同/合规规范与手册（约 `1 MiB – 2 GiB/段`）**：要求标题层级、代码块、表格和上下文绝不被暴力切块截断。
+  - **MCP / Coding / 研究型 Agent**：需要按 Token 预算挂载与淘汰页面（`vm_page_in` / `vm_evict`）、微秒级精确符号/报错码/无分词中文检索，以及逐字防幻觉引文校验（`vm_verify_quote`）。
+  - **离线 / 端侧 / 容器知识包分发**：将文档（含 `--extract-docs` 提取的 `.docx`/`.pdf`）打包为仅为原文 **39–46%** 的单 `.pvm` 自包含文件，零向量库、零 Embedding 模型、零外部服务。
+- **不要拿 PageVM 直接替代的场景**：
+  - **单跳口语/同义改写/潜台词召回**（如玩家/NPC 对话记忆、客服 FAQ 等不带原词的模糊意图查询）：请保留稠密向量（如 ONNX / 向量检索），或采用 **Hybrid 混合检索（RRF）**——向量路负责口语语义泛化，PageVM 负责精确规则/专有名词与原文验真。
+  - **极小、无结构、高频写入的碎片文本**（如逐轮聊天记录、`< 50 KiB` 零散笔记）：缺少章节树结构，且高频单条追加更适合 SQLite 或内存索引，而非面向读多写少的 LSM FM-Index 段。
+  - **本地小型活代码目录的随手单次搜索**：直接用 `ripgrep`（零索引构建成本，直接扫活文件）。
+  - **多机分布式 TB 级集群或多模态（图/音/视频）检索**：请使用专用分布式搜索或向量数据库。
 
 ---
 
@@ -219,8 +233,9 @@ Python 零依赖 SDK 用法见 [`python/README.md`](python/README.md) 与 [`exam
 
 ## 坦诚的边界与局限
 
-- **极小语料（`< ~50 KiB`）**：Huffman 小波树与 `C[]` 前缀表存在固定头部开销（约 10 KiB），文件很少时 `.pvm` 会大于原文；到达数百 KiB / MiB 以上后压缩比稳定在 **~39–46%**。
-- **纯同义改写（无共享字面词）**：单次字面检索不会自动把“汽车”匹配到“轿车”。建议配合 `pagevm ask` 或 MCP Agent 浏览 `vm_tree` 目录并换词多轮追问（和工程师翻文档的方式一致）。
+- **纯同义改写与口语潜台词（无共享字面词）**：单次字面检索不会自动把“汽车”匹配到“轿车”，也不会直接召回不含原词的口语潜台词。建议配合 `pagevm ask` 或 MCP Agent 浏览 `vm_tree` 目录并换词多轮追问；若是单跳低延迟语义场景，请与 Embedding 组成 Hybrid 混合检索。
+- **整页挂载的单次 Token 体积偏大**：为保证代码块与章节完整，完整页单次挂载均值约为 `1,480–2,085` tokens（固定切块为 `155–672`）。遇到超长章节时请结合 `vm_read_lines` 按行读取并用 `vm_evict` 及时回收上下文预算。
+- **读多写少、单机边界与极小语料**：Huffman 小波树与 `C[]` 前缀表存在约 10 KiB 固定头部开销，`< ~50 KiB` 时 `.pvm` 会大于原文（数百 KiB / MiB 以上稳定在 **~39–46%**）；LSM 段适合读多写少的文档库而非高频单条追加。当前单段采用 `u32` 坐标（单段上限约 `2 GiB`，多段可扩展），不含多机分布式 TB 级集群与多模态检索。
 - **DOCX / PDF 文档**：`pagevm index --extract-docs` 已内置纯 Rust `.docx` 标题/列表/表格提取（零新依赖，存为 `<file>.docx.md`），若系统装有 `pdftotext` 亦自动提取 `.pdf` 文本；扫描版/复杂排版 PDF 仍建议先用 `marker` / `docling` 转为 Markdown。
 
 ## 社区与致谢
