@@ -1293,3 +1293,251 @@ fn test_v07_lazy_tree_pagination_path_filter_stems_cjk_and_default_dir_skip() {
     let _ = fs::remove_dir_all(&src);
     let _ = fs::remove_dir_all(&store_dir);
 }
+
+#[test]
+fn test_mcp_all_17_tools_end_to_end_and_annotations() {
+    let store_dir = temp_dir("mcp_all_17");
+    let mut store = VmStore::open_or_create(&store_dir, 16, 32).unwrap();
+
+    let repeated_block = "SHARED_SECURITY_INVARIANT: rotate_signing_keys_every_30_days_and_revoke_leaked_tokens_immediately_without_grace_period.\n";
+    let auth_doc = format!(
+        "# Auth Spec\n\n## Error Codes\nERR_TOKEN_EXPIRED_4001 happens after 15m.\nERR_TOKEN_REUSED_4019 revokes family.\nSee [Billing](billing.md) for quota enforcement.\n\n## Policy\n{repeated_block}"
+    );
+    let billing_doc = format!(
+        "# Billing Spec\n\n## Quota\nQuota resets hourly with ERR_TOKEN_EXPIRED_4001 guard.\n\n## Policy\n{repeated_block}"
+    );
+
+    store
+        .upsert_document("auth.md", auth_doc.as_bytes())
+        .unwrap();
+    store
+        .upsert_document("billing.md", billing_doc.as_bytes())
+        .unwrap();
+    store.compact(64).unwrap();
+
+    let mut session = VirtualMemorySession::new(4096);
+    let mut next_id = 1u64;
+    let mut call_tool = |store: &mut VmStore,
+                         session: &mut VirtualMemorySession,
+                         name: &str,
+                         args: serde_json::Value| {
+        let id = next_id;
+        next_id += 1;
+        let resp = handle_jsonrpc_message(
+            store,
+            session,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": args }
+            }),
+        )
+        .expect("expected JSON-RPC response");
+        assert_eq!(
+            resp["result"]["isError"].as_bool(),
+            Some(false),
+            "tool `{name}` returned error: {resp}"
+        );
+        let txt = resp["result"]["content"][0]["text"].as_str().unwrap();
+        serde_json::from_str::<serde_json::Value>(txt).unwrap()
+    };
+
+    // 0. Protocol handshake + tools/list verification (all 17 tools + 4 boolean hints each).
+    let init = handle_jsonrpc_message(
+        &mut store,
+        &mut session,
+        &json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {} }),
+    )
+    .unwrap();
+    assert_eq!(init["result"]["serverInfo"]["name"], "pagevm");
+
+    let list_resp = handle_jsonrpc_message(
+        &mut store,
+        &mut session,
+        &json!({ "jsonrpc": "2.0", "id": 999, "method": "tools/list", "params": {} }),
+    )
+    .unwrap();
+    let tools = list_resp["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 17);
+    for tool in tools {
+        let ann = &tool["annotations"];
+        assert!(
+            ann["readOnlyHint"].is_boolean(),
+            "missing readOnlyHint on {tool}"
+        );
+        assert!(
+            ann["destructiveHint"].is_boolean(),
+            "missing destructiveHint on {tool}"
+        );
+        assert!(
+            ann["idempotentHint"].is_boolean(),
+            "missing idempotentHint on {tool}"
+        );
+        assert!(
+            ann["openWorldHint"].is_boolean(),
+            "missing openWorldHint on {tool}"
+        );
+    }
+
+    // 1. vm_stat
+    let stat = call_tool(&mut store, &mut session, "vm_stat", json!({}));
+    assert_eq!(stat["store"]["live_docs"].as_u64(), Some(2));
+
+    // 2. vm_tree
+    let tree = call_tool(
+        &mut store,
+        &mut session,
+        "vm_tree",
+        json!({ "filter": "auth", "max_depth": 3, "limit": 10, "offset": 0 }),
+    );
+    assert_eq!(tree["returned_docs"].as_u64(), Some(1));
+
+    // 3. vm_count
+    let cnt = call_tool(
+        &mut store,
+        &mut session,
+        "vm_count",
+        json!({ "pattern": "ERR_TOKEN_EXPIRED_4001", "case_insensitive": false }),
+    );
+    assert_eq!(cnt["count"].as_u64(), Some(2));
+
+    // 4. vm_locate
+    let loc = call_tool(
+        &mut store,
+        &mut session,
+        "vm_locate",
+        json!({ "pattern": "ERR_TOKEN_REUSED_4019", "path_filter": "auth.md", "limit": 5 }),
+    );
+    assert_eq!(loc["total"].as_u64(), Some(1));
+    let page_addr = loc["hits"][0]["page_addr"].as_str().unwrap().to_string();
+
+    // 5. vm_search_pages
+    let search = call_tool(
+        &mut store,
+        &mut session,
+        "vm_search_pages",
+        json!({ "query": "ERR_TOKEN_REUSED_4019 family", "limit": 5 }),
+    );
+    assert!(!search["hits"].as_array().unwrap().is_empty());
+
+    // 6. vm_regex
+    let rx = call_tool(
+        &mut store,
+        &mut session,
+        "vm_regex",
+        json!({ "pattern": "ERR_TOKEN_[A-Z]+_\\d{4}", "limit": 10 }),
+    );
+    assert_eq!(rx["hits"].as_array().unwrap().len(), 3);
+
+    // 7. vm_page_in
+    let paged = call_tool(
+        &mut store,
+        &mut session,
+        "vm_page_in",
+        json!({ "addr": page_addr, "pin": false }),
+    );
+    assert!(paged["content"]
+        .as_str()
+        .unwrap()
+        .contains("ERR_TOKEN_REUSED_4019"));
+
+    // 8. vm_read_lines
+    let lines = call_tool(
+        &mut store,
+        &mut session,
+        "vm_read_lines",
+        json!({ "doc": "auth.md", "start": 1, "end": 6 }),
+    );
+    assert!(lines["content"].as_str().unwrap().contains("Auth Spec"));
+
+    // 9. vm_verify_quote
+    let vq = call_tool(
+        &mut store,
+        &mut session,
+        "vm_verify_quote",
+        json!({ "quote": "ERR_TOKEN_REUSED_4019 revokes family.", "doc": "auth.md" }),
+    );
+    assert_eq!(vq["verified"].as_bool(), Some(true));
+
+    // 10. vm_record_evidence
+    let ev = call_tool(
+        &mut store,
+        &mut session,
+        "vm_record_evidence",
+        json!({
+            "claim": "Reused refresh tokens revoke the entire token family",
+            "quote": "ERR_TOKEN_REUSED_4019 revokes family.",
+            "doc": "auth.md"
+        }),
+    );
+    assert_eq!(ev["verified_by_fm"].as_bool(), Some(true));
+    let ev_id = ev["id"].as_u64().unwrap();
+
+    // 11. vm_add_gap
+    let gap = call_tool(
+        &mut store,
+        &mut session,
+        "vm_add_gap",
+        json!({ "question": "What happens on ERR_TOKEN_REUSED_4019?" }),
+    );
+    let gap_id = gap["id"].as_u64().unwrap();
+
+    // 12. vm_resolve_gap
+    let resolved = call_tool(
+        &mut store,
+        &mut session,
+        "vm_resolve_gap",
+        json!({
+            "id": gap_id,
+            "resolution": "Revokes the token family immediately",
+            "evidence_ids": [ev_id],
+            "unanswerable": false
+        }),
+    );
+    assert_eq!(resolved["status"], "resolved");
+
+    // 13. vm_evict
+    let evict = call_tool(
+        &mut store,
+        &mut session,
+        "vm_evict",
+        json!({ "addr": page_addr, "digest": "Checked token reuse policy" }),
+    );
+    assert_eq!(evict["evicted"]["addr"], page_addr);
+
+    // 14. vm_state
+    let state = call_tool(&mut store, &mut session, "vm_state", json!({}));
+    assert_eq!(state["evidence"].as_array().unwrap().len(), 1);
+    assert_eq!(state["evicted_stubs"].as_array().unwrap().len(), 1);
+
+    // 15. vm_links
+    let links = call_tool(
+        &mut store,
+        &mut session,
+        "vm_links",
+        json!({ "doc": "auth.md" }),
+    );
+    assert!(links["outgoing"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v["target"].as_str() == Some("billing.md")));
+
+    // 16. vm_dupes
+    let dupes = call_tool(&mut store, &mut session, "vm_dupes", json!({ "limit": 10 }));
+    assert!(!dupes["duplicates"].as_array().unwrap().is_empty());
+
+    // 17. vm_next
+    let next = call_tool(
+        &mut store,
+        &mut session,
+        "vm_next",
+        json!({ "prefix": "ERR_TOKEN_", "span_bytes": 16, "top_k": 5 }),
+    );
+    assert_eq!(next["total"].as_u64(), Some(3));
+    assert!(!next["continuations"].as_array().unwrap().is_empty());
+
+    drop(store);
+    let _ = fs::remove_dir_all(&store_dir);
+}

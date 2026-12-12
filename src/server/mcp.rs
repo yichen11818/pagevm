@@ -367,36 +367,29 @@ fn dispatch_tool(
 }
 
 pub fn tool_definitions() -> Value {
-    let ro = |title: &str| {
-        json!({
-            "title": title,
-            "readOnlyHint": true,
-            "destructiveHint": false,
-            "idempotentHint": true,
-            "openWorldHint": false
-        })
-    };
-    let rw = |title: &str, idempotent: bool| {
-        json!({
-            "title": title,
-            "readOnlyHint": false,
-            "destructiveHint": false,
-            "idempotentHint": idempotent,
-            "openWorldHint": false
-        })
-    };
-
     json!([
         {
             "name": "vm_stat",
             "description": "Inspect PageVM store statistics (raw size vs compressed .pvm self-index ratio, segments, docs, structural pages) and active working-memory RAM utilization, including token savings avoided and reclaimed by Context GC. Call first to check corpus size and RAM budget.",
-            "annotations": ro("Store & RAM Statistics"),
+            "annotations": {
+                "title": "Store & RAM Statistics",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
         },
         {
             "name": "vm_tree",
             "description": "Browse the zero-chunk hierarchical Page Table (documents, Markdown headings, code functions/classes/structs, config sections) with token estimates and optional sleep-time summaries. Paginated by default (`limit: 40`) to protect context budget on large repos; pass `filter` or `offset` to narrow results before calling `vm_page_in`.",
-            "annotations": ro("Browse Structural Page Table"),
+            "annotations": {
+                "title": "Browse Structural Page Table",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -411,7 +404,13 @@ pub fn tool_definitions() -> Value {
         {
             "name": "vm_count",
             "description": "Exact O(|pattern|) substring occurrence count via compressed FM-Index backward search. Supports English, code identifiers, error codes, interior substrings, and unsegmented CJK with zero tokenization blind spots. Use before vm_locate to check hit cardinality.",
-            "annotations": ro("Exact Substring Count"),
+            "annotations": {
+                "title": "Exact Substring Count",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -425,7 +424,13 @@ pub fn tool_definitions() -> Value {
         {
             "name": "vm_locate",
             "description": "Locate exact occurrences of any literal substring via FM-Index backward search, mapped to enclosing structural page address (`doc#pN`), 1-indexed line, column, and surrounding context snippet. Use when you know a specific identifier, flag, error code, or phrase; pass `path_filter` to scope to a subdirectory.",
-            "annotations": ro("Locate Exact Substring"),
+            "annotations": {
+                "title": "Locate Exact Substring",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -442,7 +447,13 @@ pub fn tool_definitions() -> Value {
         {
             "name": "vm_search_pages",
             "description": "Zero-vector, zero-chunk structural page search ranking intact sections and code symbols using FM-Index IDF, term coverage, proximity, exact quoted phrases, stem/CJK fallbacks, filename match, and title bonuses. Preferred entry point for multi-word queries; pass `path_filter` to scope to a subdirectory and mount top hits with `vm_page_in`.",
-            "annotations": ro("Search Structural Pages"),
+            "annotations": {
+                "title": "Search Structural Pages",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -458,7 +469,13 @@ pub fn tool_definitions() -> Value {
         {
             "name": "vm_regex",
             "description": "Run a Rust regular expression search accelerated by FM-Index literal-anchor pre-filtering, returning enclosing page addresses, lines, and snippets. Prefer vm_locate for plain literals.",
-            "annotations": ro("Anchored Regex Search"),
+            "annotations": {
+                "title": "Anchored Regex Search",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -472,7 +489,13 @@ pub fn tool_definitions() -> Value {
         {
             "name": "vm_page_in",
             "description": "Mount an intact structural page (e.g. `docs/spec.md#p3`) from the compressed self-index into session working-memory RAM without breaking code fences or scopes. Automatically LRU-evicts unpinned pages if over budget. Does not modify files on disk.",
-            "annotations": rw("Mount Page Into RAM", true),
+            "annotations": {
+                "title": "Mount Page Into RAM",
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -486,7 +509,13 @@ pub fn tool_definitions() -> Value {
         {
             "name": "vm_read_lines",
             "description": "Losslessly reconstruct an exact 1-indexed inclusive line range directly from the compressed .pvm self-index without altering session working-memory RAM.",
-            "annotations": ro("Read Exact Line Range"),
+            "annotations": {
+                "title": "Read Exact Line Range",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -501,7 +530,13 @@ pub fn tool_definitions() -> Value {
         {
             "name": "vm_evict",
             "description": "Context GC (MemR³): release a digested page from session working-memory RAM and replace it with a compact 1-line masked stub while retaining all recorded evidence atoms. Does not delete indexed data on disk.",
-            "annotations": rw("Evict Page From RAM", false),
+            "annotations": {
+                "title": "Evict Page From RAM",
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -515,7 +550,13 @@ pub fn tool_definitions() -> Value {
         {
             "name": "vm_record_evidence",
             "description": "Record a grounded Evidence Atom (`claim` + verbatim `quote`) into the MemR³ session state. Automatically verified against the compressed FM-Index so fabricated or altered quotes are flagged `verified: false`.",
-            "annotations": rw("Record Verified Evidence", false),
+            "annotations": {
+                "title": "Record Verified Evidence",
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -530,7 +571,13 @@ pub fn tool_definitions() -> Value {
         {
             "name": "vm_verify_quote",
             "description": "Check directly against the compressed FM-Index whether a quote exists verbatim in the corpus, returning exact doc/page/line coordinates (or `verified: false` if mutated or absent). Read-only alternative to vm_record_evidence.",
-            "annotations": ro("Verify Verbatim Quote"),
+            "annotations": {
+                "title": "Verify Verbatim Quote",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -544,7 +591,13 @@ pub fn tool_definitions() -> Value {
         {
             "name": "vm_add_gap",
             "description": "Register an open information gap (sub-question) in the session's MemR³ Evidence-Gap State Machine for multi-hop investigation. In-memory session state only.",
-            "annotations": rw("Add Evidence Gap", false),
+            "annotations": {
+                "title": "Add Evidence Gap",
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -557,7 +610,13 @@ pub fn tool_definitions() -> Value {
         {
             "name": "vm_resolve_gap",
             "description": "Mark an open MemR³ information gap as resolved (or explicitly unanswerable) and link it to verified evidence IDs from vm_record_evidence. In-memory session state only.",
-            "annotations": rw("Resolve Evidence Gap", true),
+            "annotations": {
+                "title": "Resolve Evidence Gap",
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -573,13 +632,25 @@ pub fn tool_definitions() -> Value {
         {
             "name": "vm_state",
             "description": "Return the complete MemR³ working-memory session snapshot: RAM gauge, page faults/hits/evictions, resident pages, masked stubs, verified evidence atoms, and open/resolved gaps.",
-            "annotations": ro("Inspect Session Memory State"),
+            "annotations": {
+                "title": "Inspect Session Memory State",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
         },
         {
             "name": "vm_links",
             "description": "List outgoing links/imports and incoming backlinks for an indexed document.",
-            "annotations": ro("Document Links & Backlinks"),
+            "annotations": {
+                "title": "Document Links & Backlinks",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -592,7 +663,13 @@ pub fn tool_definitions() -> Value {
         {
             "name": "vm_dupes",
             "description": "List exact repeated text or code blocks discovered across documents via Kasai BWT/LCP intervals (zero embeddings), returning block length, occurrence count, preview snippet, and all matching `doc#pN` locations. Use when auditing copy-pasted logic, duplicated policies, or redundant boilerplate across a repository (populated during initial index or `pagevm sleep`).",
-            "annotations": ro("List Exact Repeated Blocks"),
+            "annotations": {
+                "title": "List Exact Repeated Blocks",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -604,7 +681,13 @@ pub fn tool_definitions() -> Value {
         {
             "name": "vm_next",
             "description": "Infini-gram style prefix continuation frequency lookup returning the total match count and top-k most common exact byte spans immediately following a literal prefix across the corpus. Use to enumerate all error codes, config keys, enum variants, or API routes sharing a common prefix (e.g. `ERR_`, `PAGEVM_`, `/api/v1/`) without running regex or scanning full files.",
-            "annotations": ro("Prefix Continuation Frequencies"),
+            "annotations": {
+                "title": "Prefix Continuation Frequencies",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
