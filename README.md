@@ -16,6 +16,8 @@
 [![M8ven Score](https://m8ven.ai/badge/mcp/yichen11818-pagevm-v44w4a?v=91278d7a93e54ad1cd9a9690ab6910b2)](https://m8ven.ai/mcp/yichen11818-pagevm-v44w4a?s=readme)
 [![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-yichen11818-pagevm-a9dff878/badge.svg)](https://www.tensorblock.co/mcp/servers/github-yichen11818-pagevm-a9dff878)
 
+<a href="https://origintech.live/products/pagevm" target="_blank"><img src="https://origintech.live/badge.svg" alt="PageVM — featured on Origin Tech" width="200" height="44"></a>
+
 **English** | [简体中文](README_CN.md) | [Website](https://yichen11818.github.io/pagevm/)
 
 <br/>
