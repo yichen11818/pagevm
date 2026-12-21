@@ -14,7 +14,6 @@
 [![MCP](https://img.shields.io/badge/MCP-17%20个原生工具-fbbf24.svg)](#一键接入-mcp-server)
 [![Glama MCP](https://glama.ai/mcp/servers/@yichen11818/pagevm/badges/score.svg)](https://glama.ai/mcp/servers/@yichen11818/pagevm)
 [![M8ven Score](https://m8ven.ai/badge/mcp/yichen11818-pagevm-v44w4a?v=91278d7a93e54ad1cd9a9690ab6910b2)](https://m8ven.ai/mcp/yichen11818-pagevm-v44w4a?s=readme)
-
 [![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-yichen11818-pagevm-a9dff878/badge.svg)](https://www.tensorblock.co/mcp/servers/github-yichen11818-pagevm-a9dff878)
 
 [English](README.md) | **简体中文** | [官网](https://yichen11818.github.io/pagevm/)
