@@ -9,7 +9,7 @@
       "name": "pagevm",
       "source": "./plugins/pagevm",
       "description": "Zero-chunk, zero-vector virtual memory MCP server and MemR3 retrieval workflow skill for large codebases and docs.",
-      "version": "0.7.0",
+      "version": "0.8.0",
       "author": {
         "name": "yichen11818",
         "url": "https://github.com/yichen11818"

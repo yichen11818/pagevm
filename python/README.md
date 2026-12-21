@@ -5,10 +5,10 @@ Zero-dependency Python SDK and **Recursive Language Model (RLM)** workspace back
 ## Install
 
 ```bash
-pip install -e ./python
+pip install pagevm
 ```
 
-Make sure the `pagevm` binary is on your `PATH` (or pass `binary="/path/to/pagevm"`).
+Install the companion `pagevm` Rust binary (`brew install yichen11818/tap/pagevm`, `cargo install pagevm`, or prebuilt release binary from [GitHub Releases](https://github.com/yichen11818/pagevm/releases/latest)) and make sure it is on your `PATH` (or pass `binary="/path/to/pagevm"`).
 
 ## Quick Start
 

@@ -1541,3 +1541,228 @@ fn test_mcp_all_17_tools_end_to_end_and_annotations() {
     drop(store);
     let _ = fs::remove_dir_all(&store_dir);
 }
+
+#[cfg(feature = "tree-sitter")]
+#[test]
+fn test_tree_sitter_ast_symbols_nested_methods_decorators_and_call_graph() {
+    assert!(pagevm::mmu::parser::active_parser_backend().contains("tree-sitter"));
+
+    let store_dir = temp_dir("ts_ast");
+    let mut store = VmStore::open_or_create(&store_dir, 16, 32).unwrap();
+
+    // 1. Rust: leading #[derive]/#[inline], multi-line signature, impl Trait for Type + nested methods, macro_rules!, calls
+    let auth_rs = r#"use std::collections::HashMap;
+use crate::policy::{QuotaRule, check_quota};
+
+#[derive(Debug)]
+pub struct TokenVerifier {
+    pub ttl_secs: u64,
+}
+
+macro_rules! audit_event {
+    ($name:expr) => { $name };
+}
+
+impl TokenVerifier {
+    #[inline]
+    pub fn verify_refresh_chain(
+        &self,
+        family_id: &str,
+        nonce: u64,
+    ) -> bool {
+        let _ = audit_event!("refresh");
+        check_quota(family_id, nonce)
+    }
+}
+"#;
+
+    let policy_rs = r#"pub struct QuotaRule;
+
+pub fn check_quota(family_id: &str, nonce: u64) -> bool {
+    !family_id.is_empty() && nonce > 0
+}
+"#;
+
+    // 2. Python: decorated class + decorated nested method + call
+    let worker_py = r#"from auth_client import verify_refresh_chain
+
+@dataclass
+class SessionWorker:
+    @staticmethod
+    def dispatch_refresh(
+        family_id: str,
+        nonce: int,
+    ) -> bool:
+        return verify_refresh_chain(family_id, nonce)
+"#;
+
+    // 3. TypeScript: exported multi-line arrow function + exported class with nested method
+    let client_ts = r#"import { TokenBox } from "./tokens";
+
+export const refreshSession = async (
+    familyId: string,
+    retries: number,
+): Promise<boolean> => {
+    return verify_refresh_chain(familyId, retries);
+};
+
+export class GatewayClient {
+    async revokeFamily(id: string): Promise<void> {
+        await refreshSession(id, 1);
+    }
+}
+"#;
+
+    // 4. Go: struct + interface + method with pointer receiver + call
+    let srv_go = r#"package gateway
+
+import "context"
+
+type GateServer struct {
+    Addr string
+}
+
+type Verifier interface {
+    Verify(id string) bool
+}
+
+func (s *GateServer) HandleRefresh(ctx context.Context, id string) bool {
+    return check_quota(id, 1)
+}
+"#;
+
+    // 5. Fallback language (SQL) must still parse cleanly via built-in parser.
+    let schema_sql = "CREATE TABLE tokens (id BIGINT PRIMARY KEY);\n";
+
+    store
+        .upsert_document("src/auth.rs", auth_rs.as_bytes())
+        .unwrap();
+    store
+        .upsert_document("src/policy.rs", policy_rs.as_bytes())
+        .unwrap();
+    store
+        .upsert_document("scripts/worker.py", worker_py.as_bytes())
+        .unwrap();
+    store
+        .upsert_document("web/client.ts", client_ts.as_bytes())
+        .unwrap();
+    store
+        .upsert_document("go/srv.go", srv_go.as_bytes())
+        .unwrap();
+    store
+        .upsert_document("db/schema.sql", schema_sql.as_bytes())
+        .unwrap();
+
+    let docs = store.live_docs();
+
+    // Rust assertions
+    let auth_doc = docs.iter().find(|d| d.path == "src/auth.rs").unwrap();
+    let struct_page = auth_doc
+        .pages
+        .iter()
+        .find(|p| p.title == "struct TokenVerifier")
+        .expect("expected struct TokenVerifier");
+    let (_, struct_text) = store.read_page(&struct_page.addr).unwrap();
+    assert!(
+        struct_text.contains("#[derive(Debug)]"),
+        "expected leading #[derive] attribute included in struct page: {struct_text}"
+    );
+    assert!(auth_doc
+        .pages
+        .iter()
+        .any(|p| p.title == "macro audit_event"));
+    let impl_page = auth_doc
+        .pages
+        .iter()
+        .find(|p| p.title == "impl TokenVerifier")
+        .expect("expected impl TokenVerifier");
+    let method_page = auth_doc
+        .pages
+        .iter()
+        .find(|p| p.title == "fn verify_refresh_chain")
+        .expect("expected nested method fn verify_refresh_chain");
+    assert_eq!(method_page.parent, Some(impl_page.local_id));
+    assert!(auth_doc
+        .refs
+        .iter()
+        .any(|r| r.kind == "call" && r.target == "check_quota"));
+    assert!(auth_doc
+        .refs
+        .iter()
+        .any(|r| r.kind == "import" && r.target.contains("policy::check_quota")));
+
+    // Cross-file call-graph incoming links on src/policy.rs!
+    let policy_links = store.links("src/policy.rs").unwrap();
+    assert!(
+        policy_links
+            .incoming
+            .iter()
+            .any(|r| r.source_doc == "src/auth.rs"
+                && r.kind == "call"
+                && r.target == "check_quota"),
+        "expected incoming call from src/auth.rs -> check_quota, got {:?}",
+        policy_links.incoming
+    );
+    assert!(
+        policy_links
+            .incoming
+            .iter()
+            .any(|r| r.source_doc == "go/srv.go" && r.kind == "call" && r.target == "check_quota"),
+        "expected incoming call from go/srv.go -> check_quota"
+    );
+
+    // Python decorated class + nested decorated method assertions
+    let py_doc = docs.iter().find(|d| d.path == "scripts/worker.py").unwrap();
+    let py_cls = py_doc
+        .pages
+        .iter()
+        .find(|p| p.title == "class SessionWorker")
+        .expect("expected class SessionWorker");
+    assert!(store
+        .read_page(&py_cls.addr)
+        .unwrap()
+        .1
+        .contains("@dataclass"));
+    let py_meth = py_doc
+        .pages
+        .iter()
+        .find(|p| p.title == "def dispatch_refresh")
+        .expect("expected def dispatch_refresh");
+    assert_eq!(py_meth.parent, Some(py_cls.local_id));
+    assert!(store
+        .read_page(&py_meth.addr)
+        .unwrap()
+        .1
+        .contains("@staticmethod"));
+
+    // TypeScript export multi-line arrow fn + class nested method assertions
+    let ts_doc = docs.iter().find(|d| d.path == "web/client.ts").unwrap();
+    assert!(ts_doc.pages.iter().any(|p| p.title == "fn refreshSession"));
+    let ts_cls = ts_doc
+        .pages
+        .iter()
+        .find(|p| p.title == "class GatewayClient")
+        .expect("expected class GatewayClient");
+    let ts_meth = ts_doc
+        .pages
+        .iter()
+        .find(|p| p.title == "fn revokeFamily")
+        .expect("expected nested method fn revokeFamily");
+    assert_eq!(ts_meth.parent, Some(ts_cls.local_id));
+
+    // Go struct + interface + receiver method assertions
+    let go_doc = docs.iter().find(|d| d.path == "go/srv.go").unwrap();
+    assert!(go_doc.pages.iter().any(|p| p.title == "struct GateServer"));
+    assert!(go_doc.pages.iter().any(|p| p.title == "interface Verifier"));
+    assert!(go_doc
+        .pages
+        .iter()
+        .any(|p| p.title.contains("HandleRefresh")));
+
+    // Non-tree-sitter fallback language (SQL) still intact
+    let sql_doc = docs.iter().find(|d| d.path == "db/schema.sql").unwrap();
+    assert!(sql_doc.pages.iter().any(|p| p.title == "TABLE tokens"));
+
+    drop(store);
+    let _ = fs::remove_dir_all(&store_dir);
+}

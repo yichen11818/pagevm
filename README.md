@@ -61,7 +61,7 @@ Traditional RAG tries to bolt external memory onto LLMs using three destructive 
 **PageVM treats external knowledge like an OS Virtual Memory subsystem:**
 
 - **Compressed Self-Index (`Disk Swap`)**: Pure-Rust linear-time `SA-IS` + Burrows-Wheeler Transform + parallel top-down Huffman Wavelet Tree with 2048-bit bidirectional SIMD (`AVX2`/`POPCNT`/`NEON`) & SWAR popcount superblocks + bit-packed sampled `SA`/`ISA` + demand-paged 64-doc deflate Page Table (`PVM1` v5, 8-byte-aligned for zero-copy `--mmap` in **`1.8–2.8 ms`**, backward-compatible with v3/v4). **No raw text copy is stored on disk** — `.pvm` files shrink to **39.2–45.7% of raw size** (`38.6%` in v3/v4, `34.4–41.4%` FM-Index core) while reconstructing every byte **100% losslessly** (`pagevm export`) and answering exact substring counts in **`O(|pattern|)` microseconds**.
-- **Native Structural Page Table (`MMU`)**: Parses Markdown heading trees (with YAML frontmatter & code-fence safety), source code symbols (Rust, Python, TS/JS incl. arrow functions, Go, Java, C/C++, C#), JSON, SQL DDL, TOML/YAML/HTML, and cross-document backlinks in milliseconds — **zero LLM API calls to ingest**.
+- **Native Structural Page Table (`MMU`)**: Parses Markdown heading trees (with YAML frontmatter & code-fence safety), source code symbols (Rust, Python, TS/JS incl. arrow functions, Go, Java, C/C++, C#), JSON, SQL DDL, TOML/YAML/HTML, and cross-document backlinks in milliseconds — **zero LLM API calls to ingest**. Need deeper AST nesting & call-graph edges? Opt in with `cargo build --release --features tree-sitter` (default build stays 100% zero-C-toolchain).
 - **Working-Memory Pager & Context GC (`RAM`)**: Mount intact pages (`doc.md#p4`) under a strict token budget with `pin` and automatic LRU eviction. Implements the **MemR³ Evidence-Gap State Machine** (`retrieve → page_in → record_evidence → evict → answer`), masking digested pages into 1-line stubs while retaining verified evidence IDs.
 - **Verbatim Citation Proofs**: Every recorded quote is checked directly against the compressed FM-Index — fabricated citations are immediately flagged `UNVERIFIED`.
 - **Programmable RLM Runtime**: Run safe multi-step query scripts (`pagevm eval`) or recursive `sub_query()` fan-outs in Python / autonomous `pagevm ask`.
@@ -351,7 +351,7 @@ Every retrieval design makes trade-offs. Here is where PageVM is **not** magic:
 
 - [x] `mmap`-backed `.pvm` segment reader & demand-paged `PMV2` lazy Page Table (`v0.4.0` / `v0.6.0`, `--mmap` / `--verify`, `PVM1` v5, `1.8–2.8 ms` full open)
 - [x] Optional SIMD / AVX2 / NEON popcount rank kernel in `CompactBitVec` (`v0.4.0`, runtime-detected, zero external crates)
-- [ ] Optional `tree-sitter` parser feature for deeper AST symbol & call-graph pages
+- [x] Optional `tree-sitter` parser feature (`--features tree-sitter`, `v0.8.0`) for deeper AST symbol boundaries & call-graph `CrossRef` edges (Rust, Python, TS/TSX, JS, Go; default build stays zero-C)
 - [x] Built-in DOCX layout-preserving extractor & optional `pdftotext` PDF bridge (`v0.6.0`, `--extract-docs`, zero new crates)
 - [x] Homebrew tap (`brew install yichen11818/tap/pagevm`), GHCR OCI image & Official MCP Registry (`io.github.yichen11818/pagevm`, `v0.7.0`)
 - [ ] Native `crates.io` (`cargo install pagevm`) & PyPI (`pip install pagevm`) prebuilt wheels

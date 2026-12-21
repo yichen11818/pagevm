@@ -53,3 +53,24 @@ jobs:
           "$BIN" --store ./.ci_pagevm export ./.ci_export
           PAGEVM_BIN="$BIN" PYTHONPATH=./python "$PY" -m unittest discover -s python/tests -v
           rm -rf ./.ci_pagevm ./.ci_export
+
+  tree-sitter-and-packaging:
+    name: Optional tree-sitter AST & Packaging (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy (--features tree-sitter)
+        run: cargo clippy --all-targets --features tree-sitter -- -D warnings
+      - name: Test (--features tree-sitter)
+        run: cargo test --features tree-sitter --verbose
+      - name: Verify crate tarball
+        run: cargo package --no-verify
+      - name: Verify Python wheel & sdist
+        run: |
+          python3 -m pip install --upgrade build twine
+          python3 -m build python --outdir dist
+          python3 -m twine check dist/*

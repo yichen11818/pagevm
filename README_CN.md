@@ -61,7 +61,7 @@ docker run -i --rm -v "$PWD:/data:ro" -v pagevm-store:/store ghcr.io/yichen11818
 **PageVM 借鉴操作系统虚拟内存，把 4 篇前沿论文融合成一个纯 Rust 单二进制引擎：**
 
 - **压缩 FM-Index 自索引（磁盘交换区）**：纯 Rust 线性时间 `SA-IS` 后缀数组 + BWT + 顶向下并行 Huffman 形状小波树（2048-bit 双向运行时 SIMD `AVX2`/`POPCNT`/`NEON` & SWAR `CompactBitVec`）+ 位压缩采样 `SA/ISA` + 64 文档分块按需懒加载页表（`PVM1` v5，8 字节对齐支持零拷贝 `--mmap`，28 MiB 仓库完整打开仅 **`2.76 ms`**，向下兼容 v3/v4）。**磁盘上不存第二份原文**，`.pvm` 总体积低至**原文的 38.6–45.7%**（`v5` `39.2–42.0%`，FM-Index 核心低至 **34.4%**），却支持 **100% SHA-256 无损字节还原**（`pagevm export`）与 **`O(|pattern|)` 微秒级精确子串统计**。
-- **原生结构页表（MMU）**：毫秒级解析 Markdown 标题树（兼容 YAML Frontmatter、防代码块伪标题）、源码符号（Rust / Python / TS / JS 含箭头函数 / Go / Java / C / C++ / C#）、JSON、SQL DDL、TOML / YAML / HTML 及跨文档双向引用 — **入库零 LLM API 调用**。
+- **原生结构页表（MMU）**：毫秒级解析 Markdown 标题树（兼容 YAML Frontmatter、防代码块伪标题）、源码符号（Rust / Python / TS / JS 含箭头函数 / Go / Java / C / C++ / C#）、JSON、SQL DDL、TOML / YAML / HTML 及跨文档双向引用 — **入库零 LLM API 调用**；如需更深层的 AST 嵌套方法与跨文件调用图，可按需开启 `cargo build --release --features tree-sitter`（默认编译保持 100% 零 C 工具链）。
 - **工作内存分页器与上下文 GC（RAM）**：按严格的 Token 预算挂载完整结构页（`doc.md#p4`），支持 `pin` 与自动 LRU 换出；内置 **MemR³ 证据缺口状态机**（`retrieve → page_in → record_evidence → evict → answer`），消化完毕的页面立刻被掩码为单行 stub 释放显存/上下文，同时保留已验证的证据 ID。
 - **FM-Index 逐字引用校验**：每条证据引文自动通过 FM-Index 反向搜索验证，**杜绝幻觉引用**。
 - **可编程 RLM 运行时**：支持安全沙箱查询脚本（`pagevm eval`）与递归 `sub_query()` 子模型分治。

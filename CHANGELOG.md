@@ -2,6 +2,22 @@
 
 All notable changes to **PageVM** are documented here.
 
+## [0.8.0] - 2026-12-21
+
+### Added
+- **Optional `--features tree-sitter` AST symbol & call-graph parser (closes #5, `src/mmu/ts_parser.rs`)**:
+  - Opt-in Cargo feature (`cargo build --release --features tree-sitter`) powered by `tree-sitter 0.25` with bundled grammars for **Rust, Python, TypeScript/TSX, JavaScript, and Go**.
+  - Extracts AST-accurate nested methods (`impl` / `trait` / `class`), multi-line signatures, Rust `macro_rules!` and leading `#[...]` attributes, Python `@decorator` definitions, TS/JS `export` arrow functions and class methods, and Go receiver methods.
+  - Extracts denoised outgoing `import` and `call` `CrossRef` edges (capped cleanly per document), and enhances `VmStore::links()` (`vm_links`) to surface incoming cross-file `call` callers matching declared symbols.
+  - Default `cargo build` stays **100% zero-C-toolchain** and fast; languages without a `tree-sitter` grammar (Markdown, SQL, JSON, YAML, TOML, HTML, C/C++, Java, etc.) fall back seamlessly to the built-in parser.
+  - `pagevm doctor` now reports the active `parser_backend`.
+- **Automated `crates.io` & `PyPI` publishing pipeline (closes #7, `.github/workflows/publish-packages.yml`)**:
+  - Added dual-mode `publish-packages.yml` publishing the Rust crate (`crates.io` via `CARGO_REGISTRY_TOKEN` or OIDC `crates-io-auth-action`) and zero-dependency Python SDK (`PyPI` via OIDC Trusted Publishing) on `v*` tags and `workflow_dispatch`.
+  - Updated `python/pyproject.toml`, `python/README.md`, `Cargo.toml` exclude patterns, and CI matrix (`--features tree-sitter` + wheel/sdist + crate tarball verification).
+
+### Tests
+- Added `test_mcp_all_17_tools_end_to_end_and_annotations` (17/17 MCP tools + all 4 boolean annotations verified end-to-end) and `test_tree_sitter_ast_symbols_nested_methods_decorators_and_call_graph` (**25 default tests / 26 with `--features tree-sitter`**).
+
 ## [0.7.0] - 2026-12-10
 
 ### Added

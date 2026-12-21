@@ -15,7 +15,7 @@ use crate::error::{PageVmError, Result};
 use crate::index::{FmBuildTimings, FmIndex};
 use crate::mmu::docx::{extract_docx_to_markdown, extract_pdf_via_pdftotext};
 use crate::mmu::page_table::{
-    CrossRef, DocEntry, PageEntry, Segment, SegmentMeta, LINE_ANCHOR_STRIDE,
+    CrossRef, DocEntry, PageEntry, PageKind, Segment, SegmentMeta, LINE_ANCHOR_STRIDE,
 };
 use crate::mmu::parser::{parse_document, ParsedDoc};
 
@@ -2480,6 +2480,49 @@ impl VmStore {
             .unwrap_or(&norm)
             .to_ascii_lowercase();
 
+        // Declared symbol names inside `target_doc` for resolving AST `call` backlinks.
+        let mut defined_symbols: HashSet<String> = HashSet::new();
+        for p in &target_doc.pages {
+            if matches!(
+                p.kind,
+                PageKind::Function
+                    | PageKind::Struct
+                    | PageKind::Class
+                    | PageKind::Trait
+                    | PageKind::Enum
+                    | PageKind::Interface
+            ) {
+                if let Some(sym) = p.title.split_whitespace().last() {
+                    let clean = sym
+                        .split('<')
+                        .next()
+                        .unwrap_or(sym)
+                        .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                        .to_ascii_lowercase();
+                    if clean.len() >= 3
+                        && !matches!(
+                            clean.as_str(),
+                            "new"
+                                | "run"
+                                | "get"
+                                | "set"
+                                | "main"
+                                | "init"
+                                | "open"
+                                | "close"
+                                | "read"
+                                | "write"
+                                | "test"
+                                | "build"
+                                | "default"
+                        )
+                    {
+                        defined_symbols.insert(clean);
+                    }
+                }
+            }
+        }
+
         let mut incoming = Vec::new();
         for d in self.live_docs() {
             if d.path == norm {
@@ -2492,7 +2535,20 @@ impl VmStore {
                     .next()
                     .unwrap_or(&r.target)
                     .to_ascii_lowercase();
-                if t == norm.to_ascii_lowercase()
+                let is_call_match = if r.kind == "call" && !defined_symbols.is_empty() {
+                    let callee = t
+                        .rsplit("::")
+                        .next()
+                        .unwrap_or(&t)
+                        .rsplit('.')
+                        .next()
+                        .unwrap_or(&t);
+                    defined_symbols.contains(callee)
+                } else {
+                    false
+                };
+                if is_call_match
+                    || t == norm.to_ascii_lowercase()
                     || t.ends_with(&format!("/{fname}"))
                     || t == fname
                     || t == stem

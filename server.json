@@ -3,7 +3,7 @@
   "name": "io.github.yichen11818/pagevm",
   "title": "PageVM — Virtual Memory for LLMs",
   "description": "Zero-chunk, zero-vector Rust FM-Index virtual memory & 17-tool MCP server (~39% raw size).",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "websiteUrl": "https://yichen11818.github.io/pagevm/",
   "repository": {
     "url": "https://github.com/yichen11818/pagevm",
@@ -12,7 +12,7 @@
   "packages": [
     {
       "registryType": "oci",
-      "identifier": "ghcr.io/yichen11818/pagevm:0.7.0",
+      "identifier": "ghcr.io/yichen11818/pagevm:0.8.0",
       "transport": {
         "type": "stdio"
       },

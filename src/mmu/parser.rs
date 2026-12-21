@@ -125,6 +125,18 @@ fn make_head_hint(slice: &str) -> String {
     String::new()
 }
 
+/// Active code/structural parser backend reported by `pagevm doctor`.
+pub fn active_parser_backend() -> &'static str {
+    #[cfg(feature = "tree-sitter")]
+    {
+        "tree-sitter AST (rust, python, ts/tsx, js, go) + regex fallback"
+    }
+    #[cfg(not(feature = "tree-sitter"))]
+    {
+        "regex (built-in, zero-C)"
+    }
+}
+
 /// Parse a UTF-8 document into a zero-chunk native hierarchical Page Table with zero LLM calls.
 pub fn parse_document(doc_path: &str, raw_bytes: &[u8]) -> ParsedDoc {
     let text = String::from_utf8_lossy(raw_bytes);
@@ -173,25 +185,33 @@ pub fn parse_document(doc_path: &str, raw_bytes: &[u8]) -> ParsedDoc {
         };
     }
 
-    match language {
-        "markdown" => parse_markdown(
-            doc_path,
-            &text,
-            &lines,
-            &mut metadata,
-            &mut pages,
-            &mut refs,
-        ),
-        "rust" | "typescript" | "javascript" | "go" | "java" | "c" | "cpp" | "csharp" => {
-            parse_brace_code(doc_path, language, &text, &lines, &mut pages, &mut refs);
+    #[cfg(feature = "tree-sitter")]
+    let parsed_by_ast =
+        crate::mmu::ts_parser::try_parse_ast(doc_path, language, &text, &mut pages, &mut refs);
+    #[cfg(not(feature = "tree-sitter"))]
+    let parsed_by_ast = false;
+
+    if !parsed_by_ast {
+        match language {
+            "markdown" => parse_markdown(
+                doc_path,
+                &text,
+                &lines,
+                &mut metadata,
+                &mut pages,
+                &mut refs,
+            ),
+            "rust" | "typescript" | "javascript" | "go" | "java" | "c" | "cpp" | "csharp" => {
+                parse_brace_code(doc_path, language, &text, &lines, &mut pages, &mut refs);
+            }
+            "python" => parse_python(doc_path, &text, &lines, &mut pages, &mut refs),
+            "toml" | "ini" => parse_ini_toml(doc_path, &text, &lines, &mut pages),
+            "yaml" => parse_yaml(doc_path, &text, &lines, &mut pages),
+            "json" => parse_json(doc_path, &text, &lines, &mut pages),
+            "sql" => parse_sql(doc_path, &text, &lines, &mut pages),
+            "html" => parse_html(doc_path, &text, &lines, &mut pages, &mut refs),
+            _ => {}
         }
-        "python" => parse_python(doc_path, &text, &lines, &mut pages, &mut refs),
-        "toml" | "ini" => parse_ini_toml(doc_path, &text, &lines, &mut pages),
-        "yaml" => parse_yaml(doc_path, &text, &lines, &mut pages),
-        "json" => parse_json(doc_path, &text, &lines, &mut pages),
-        "sql" => parse_sql(doc_path, &text, &lines, &mut pages),
-        "html" => parse_html(doc_path, &text, &lines, &mut pages, &mut refs),
-        _ => {}
     }
 
     if let Some(ref title) = metadata.title {

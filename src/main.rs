@@ -1084,6 +1084,7 @@ fn run(cli: Cli) -> Result<()> {
                     rep.arch,
                     rep.popcount_kernel.green().bold()
                 );
+                println!("  Parser backend  : {}", rep.parser_backend);
                 println!(
                     "  Segment format  : PVM1 v{} (v3/v4 backward-compatible)",
                     rep.current_pvm_version
