@@ -9,6 +9,8 @@
 
 [![CI](https://github.com/yichen11818/pagevm/actions/workflows/ci.yml/badge.svg)](https://github.com/yichen11818/pagevm/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/yichen11818/pagevm?color=34d399)](https://github.com/yichen11818/pagevm/releases/latest)
+[![crates.io](https://img.shields.io/crates/v/pagevm?color=f97316)](https://crates.io/crates/pagevm)
+[![PyPI](https://img.shields.io/pypi/v/pagevm?color=3b82f6)](https://pypi.org/project/pagevm/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-34d399.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-单二进制%20(~7.5%20MiB)-38bdf8.svg)](Cargo.toml)
 [![MCP](https://img.shields.io/badge/MCP-17%20个原生工具-fbbf24.svg)](#一键接入-mcp-server)
@@ -33,6 +35,12 @@
 ```bash
 # Homebrew（macOS Apple Silicon / Intel & Linux x86_64）
 brew install yichen11818/tap/pagevm
+
+# Cargo（crates.io，加 `--features tree-sitter` 可开启可选 AST 与调用图解析）
+cargo install pagevm
+
+# Python SDK（PyPI，零外部依赖）
+pip install pagevm
 
 # macOS / Linux 一键安装脚本
 curl -fsSL https://raw.githubusercontent.com/yichen11818/pagevm/main/scripts/install.sh | sh

@@ -9,6 +9,8 @@
 
 [![CI](https://github.com/yichen11818/pagevm/actions/workflows/ci.yml/badge.svg)](https://github.com/yichen11818/pagevm/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/yichen11818/pagevm?color=34d399)](https://github.com/yichen11818/pagevm/releases/latest)
+[![crates.io](https://img.shields.io/crates/v/pagevm?color=f97316)](https://crates.io/crates/pagevm)
+[![PyPI](https://img.shields.io/pypi/v/pagevm?color=3b82f6)](https://pypi.org/project/pagevm/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-34d399.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-Single%20Binary%20(~7.5%20MiB)-38bdf8.svg)](Cargo.toml)
 [![MCP](https://img.shields.io/badge/MCP-17%20Native%20Tools-fbbf24.svg)](#drop-in-mcp-server)
@@ -33,6 +35,12 @@
 ```bash
 # Homebrew (macOS Apple Silicon / Intel & Linux x86_64)
 brew install yichen11818/tap/pagevm
+
+# Cargo (crates.io — add `--features tree-sitter` for optional AST & call-graph parsing)
+cargo install pagevm
+
+# Python SDK (PyPI — zero external dependencies)
+pip install pagevm
 
 # macOS / Linux shell installer
 curl -fsSL https://raw.githubusercontent.com/yichen11818/pagevm/main/scripts/install.sh | sh
@@ -354,7 +362,7 @@ Every retrieval design makes trade-offs. Here is where PageVM is **not** magic:
 - [x] Optional `tree-sitter` parser feature (`--features tree-sitter`, `v0.8.0`) for deeper AST symbol boundaries & call-graph `CrossRef` edges (Rust, Python, TS/TSX, JS, Go; default build stays zero-C)
 - [x] Built-in DOCX layout-preserving extractor & optional `pdftotext` PDF bridge (`v0.6.0`, `--extract-docs`, zero new crates)
 - [x] Homebrew tap (`brew install yichen11818/tap/pagevm`), GHCR OCI image & Official MCP Registry (`io.github.yichen11818/pagevm`, `v0.7.0`)
-- [ ] Native `crates.io` (`cargo install pagevm`) & PyPI (`pip install pagevm`) prebuilt wheels
+- [x] Native `crates.io` (`cargo install pagevm`) & PyPI (`pip install pagevm`) packages (`v0.8.0`, automated OIDC publishing via `.github/workflows/publish-packages.yml`)
 - [x] Standardized Multi-Hop QA & Repository QA evaluation harness (`v0.5.0`, `scripts/bench_rag_eval.py`)
 
 ---
